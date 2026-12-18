@@ -1,0 +1,230 @@
+"""国内景点信息核验与只提示的时间检查，独立于 LLM。"""
+import asyncio
+import math
+import re
+from datetime import date, datetime, timedelta, timezone
+from difflib import SequenceMatcher
+from typing import Optional
+
+import httpx
+
+from ..config import get_settings
+from ..models.schemas import Attraction, Budget, DayPlan, OpeningHoursInfo, SourceReference, TripPlan, TripWarning
+from .opening_hours import opening_warning, opening_windows
+
+CHINA_TZ = timezone(timedelta(hours=8))
+
+
+def china_now() -> str:
+    return datetime.now(CHINA_TZ).isoformat(timespec="seconds")
+
+
+def _text(value) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _name(value: str) -> str:
+    return re.sub(r"[\s·•()（）\-]", "", value).casefold()
+
+
+def _distance(a: tuple[float, float], b: tuple[float, float]) -> float:
+    lon1, lat1, lon2, lat2 = map(math.radians, (*a, *b))
+    h = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
+    return 6371000 * 2 * math.asin(min(1, math.sqrt(h)))
+
+
+def match_poi(attraction: Attraction, pois: list[dict], city: str = "") -> Optional[dict]:
+    """名称、行政区与坐标共同消歧；不把首条搜索结果直接当成目标。"""
+    target = _name(attraction.name_zh or attraction.name)
+    best, best_score = None, 0.0
+    for poi in pois:
+        if not isinstance(poi, dict):
+            continue
+        poi_city = _text(poi.get("cityname")) or _text(poi.get("pname"))
+        if city and poi_city and re.search(r"[\u4e00-\u9fff]", city):
+            region = city.removesuffix("市")
+            if region not in poi_city and poi_city.removesuffix("市") not in region:
+                continue
+        candidate = _name(_text(poi.get("name")))
+        score = SequenceMatcher(None, target, candidate).ratio()
+        if not target or score < 0.8:
+            continue
+        try:
+            lon, lat = map(float, poi["location"].split(","))
+            if not (73 <= lon <= 136 and 18 <= lat <= 54):
+                continue
+            separation = _distance(
+                (attraction.location.longitude, attraction.location.latitude), (lon, lat)
+            )
+            if separation > 2000:
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue
+        if score > best_score:
+            best, best_score = poi, score
+    return best
+
+
+class DomesticMapClient:
+    def __init__(self, api_key: Optional[str] = None):
+        self.api_key = get_settings().vite_amap_web_key if api_key is None else api_key
+        self.client = httpx.AsyncClient(timeout=6, trust_env=False)
+        self.limit = asyncio.Semaphore(5)
+        self.poi_cache: dict[tuple, Optional[dict]] = {}
+        self.route_cache: dict[tuple, Optional[int]] = {}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        await self.client.aclose()
+
+    async def _get(self, path: str, params: dict) -> dict:
+        if not self.api_key:
+            return {}
+        try:
+            async with self.limit:
+                response = await self.client.get(
+                    f"https://restapi.amap.com/{path}", params={**params, "key": self.api_key}
+                )
+                response.raise_for_status()
+                data = response.json()
+                return data if isinstance(data, dict) and data.get("status") == "1" else {}
+        except (httpx.HTTPError, ValueError):
+            # 不向日志输出包含 Key 的 URL；查询失败只产生待核实提示。
+            return {}
+
+    async def lookup(self, attraction: Attraction, city: str) -> Optional[dict]:
+        cache_key = (city, attraction.name_zh or attraction.name, attraction.location.longitude, attraction.location.latitude)
+        if cache_key not in self.poi_cache:
+            result = await self._get("v5/place/text", {
+                "keywords": attraction.name_zh or attraction.name, "region": city,
+                "city_limit": "true", "show_fields": "business", "page_size": 5,
+            })
+            self.poi_cache[cache_key] = match_poi(attraction, result.get("pois") or [], city)
+        return self.poi_cache[cache_key]
+
+    async def travel(self, origin: str, destination: str, city: str, transportation: str) -> Optional[int]:
+        if re.search(r"混合|mixed|骑行|bicycl", transportation, re.I):
+            return None
+        if re.search(r"公交|公共|地铁|transit|public", transportation, re.I):
+            mode = "transit"
+        elif re.search(r"步行|walk", transportation, re.I):
+            mode = "walking"
+        elif re.search(r"自驾|驾车|出租|打车|包车|driv|taxi|car", transportation, re.I):
+            mode = "driving"
+        else:
+            return None
+        cache_key = (origin, destination, city, mode)
+        if cache_key not in self.route_cache:
+            if mode == "transit":
+                data = await self._get("v3/direction/transit/integrated", {
+                    "origin": origin, "destination": destination, "city": city, "cityd": city,
+                })
+                routes = (data.get("route") or {}).get("transits") or []
+            else:
+                data = await self._get(f"v3/direction/{mode}", {"origin": origin, "destination": destination})
+                routes = (data.get("route") or {}).get("paths") or []
+            try:
+                duration = int(routes[0]["duration"])
+                self.route_cache[cache_key] = math.ceil(duration / 60) if duration >= 0 else None
+            except (IndexError, KeyError, TypeError, ValueError):
+                self.route_cache[cache_key] = None
+        return self.route_cache[cache_key]
+
+
+def _clock(minutes: int) -> str:
+    days, minute = divmod(minutes, 1440)
+    return f"{'次日 ' if days == 1 else f'+{days}天 ' if days else ''}{minute // 60:02d}:{minute % 60:02d}"
+
+
+async def check_day(day: DayPlan, city: str, maps: DomesticMapClient) -> DayPlan:
+    """只更新查询信息、估算时间和提示，不改变景点顺序或内容。"""
+    checked = day.model_copy(deep=True)
+    checked.warnings = []
+    checked.schedule_checked_at = china_now()
+    checked.schedule_stale = False
+    visit_date = date.fromisoformat(checked.date)
+    pois = await asyncio.gather(*(maps.lookup(a, city) for a in checked.attractions))
+    routes = await asyncio.gather(*(
+        maps.travel(pois[i - 1]["location"], pois[i]["location"], city, checked.transportation)
+        if pois[i - 1] and pois[i] else asyncio.sleep(0, result=None)
+        for i in range(1, len(pois))
+    ))
+    cursor: Optional[int] = int(checked.start_time[:2]) * 60 + int(checked.start_time[3:])
+    for index, (attraction, poi) in enumerate(zip(checked.attractions, pois)):
+        attraction.sources = [source for source in attraction.sources if source.kind != "amap"]
+        hours = OpeningHoursInfo(fetched_at=checked.schedule_checked_at)
+        if poi:
+            business = poi.get("business") if isinstance(poi.get("business"), dict) else {}
+            hours.weekly_text = _text(business.get("opentime_week"))
+            hours.today_text = _text(business.get("opentime_today"))
+            hours.status = "available" if hours.weekly_text or hours.today_text else "unknown"
+            attraction.poi_id = _text(poi.get("id"))
+            if attraction.poi_id:
+                attraction.sources.append(SourceReference(
+                    kind="amap", title=f"高德地图 · {poi['name']}",
+                    url=f"https://www.amap.com/detail/{attraction.poi_id}", fetched_at=checked.schedule_checked_at,
+                ))
+        attraction.opening_hours = hours
+        attraction.travel_minutes = routes[index - 1] if index else None
+        attraction.travel_source = "amap" if attraction.travel_minutes is not None else "unknown"
+        if index:
+            if attraction.travel_minutes is None:
+                cursor = None
+                checked.warnings.append(TripWarning(
+                    code="travel_unknown", attraction_index=index, severity="info",
+                    message=f"前往{attraction.name}的交通耗时待核实，此处及后续到达时间暂不估算。",
+                ))
+            elif cursor is not None:
+                cursor += attraction.travel_minutes
+            if attraction.travel_minutes is not None and attraction.travel_minutes > 90:
+                checked.warnings.append(TripWarning(code="long_transfer", attraction_index=index,
+                    message=f"前往{attraction.name}的地图交通估时约 {attraction.travel_minutes} 分钟，路程较长。"))
+        duration = max(1, min(int(attraction.visit_duration), 1440))
+        attraction.estimated_arrival = _clock(cursor) if cursor is not None else None
+        departure = cursor + duration if cursor is not None else None
+        attraction.estimated_departure = _clock(departure) if departure is not None else None
+        windows = opening_windows(hours.weekly_text, hours.today_text, visit_date,
+            datetime.fromisoformat(hours.fetched_at).astimezone(CHINA_TZ).date())
+        if cursor is not None and departure is not None:
+            code, detail = opening_warning(windows, cursor, departure)
+        elif windows == []:
+            code, detail = "closed_day", "按查询到的开放时间，当天可能闭馆，请核实或调整日期。"
+        elif windows is None:
+            code, detail = "hours_unknown", "开放时间待核实，请以景区官方公告及预约页面为准。"
+        else:
+            code, detail = "arrival_unknown", "已查询开放时间，但到达时间未知，暂无法检查入场时段。"
+        if code:
+            checked.warnings.append(TripWarning(code=code, attraction_index=index,
+                severity="info" if code.endswith("unknown") else "warning", message=f"{attraction.name}：{detail}"))
+        cursor = departure
+    total_minutes = sum(max(0, a.visit_duration) for a in checked.attractions) + sum(r or 0 for r in routes)
+    if total_minutes > 600 or (cursor is not None and cursor > 21 * 60):
+        checked.warnings.append(TripWarning(code="busy_day", message="当天游览和交通时间较长，建议预留休息时间或减少景点。"))
+    checked.warnings.append(TripWarning(code="estimate_notice", severity="info",
+        message="时间从首个景点到达时刻开始估算，未计入用餐、排队及休息；开放时间仅供参考，停止入场时间与节假日变更请以官方公告为准。"))
+    return checked
+
+
+async def check_plan(plan: TripPlan, day_index: Optional[int] = None) -> TripPlan:
+    result = plan.model_copy(deep=True)
+    async with DomesticMapClient() as maps:
+        indices = [day_index] if day_index is not None else list(range(len(result.days)))
+        # 小批量处理，避免长行程一次发出大量请求。
+        for offset in range(0, len(indices), 3):
+            batch = indices[offset:offset + 3]
+            days = await asyncio.gather(*(check_day(result.days[i], result.days[i].city or result.city, maps) for i in batch))
+            for index, day in zip(batch, days):
+                result.days[index] = day
+    return result
+
+
+def recalculate_budget(plan: TripPlan) -> None:
+    budget = plan.budget.model_copy() if plan.budget else Budget()
+    budget.total_attractions = round(sum(a.ticket_price for d in plan.days for a in d.attractions), 2)
+    budget.total_hotels = round(sum(d.hotel.estimated_cost for d in plan.days if d.hotel), 2)
+    budget.total_meals = round(sum(m.estimated_cost for d in plan.days for m in d.meals), 2)
+    budget.total = round(budget.total_attractions + budget.total_hotels + budget.total_meals
+        + budget.total_transportation + budget.total_inter_city_transport, 2)
+    plan.budget = budget
