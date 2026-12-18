@@ -1,6 +1,5 @@
 """运行时配置 API 路由"""
 
-import asyncio
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
@@ -10,6 +9,7 @@ from ...config import get_runtime_settings, update_runtime_settings
 from ...services.amap_service import reset_amap_service
 from ...services.llm_service import reset_llm
 from ...services import xhs_service
+from ...services.xhs_login_service import save_xhs_cookie, validate_xhs_cookie, xhs_login_manager
 from ...agents.trip_planner_agent import reset_trip_planner_agent
 
 router = APIRouter(prefix="/settings", tags=["运行时配置"])
@@ -38,20 +38,45 @@ async def get_settings():
     }
 
 
+class XhsCookieImportPayload(BaseModel):
+    raw: str
+
+
+async def _check_saved_xhs_cookie():
+    valid, *reason, message = await validate_xhs_cookie()
+    return {"valid": valid, "reason": reason[0] if reason else None, "message": message}
+
+
 @router.post("/test-xhs")
 async def test_xhs_cookie():
-    try:
-        if not (xhs_service.get_settings().xhs_cookie or "").strip():
-            return {"valid": False, "reason": "unconfigured", "message": "尚未配置小红书 Cookie，请填写并保存设置。"}
-        client = xhs_service.get_xhs_client()
-        await asyncio.to_thread(client.search_notes, keyword="旅游攻略", page_size=1)
-        return {"valid": True, "message": "小红书 Cookie 有效，可正常搜索攻略"}
-    except xhs_service.XHSCookieExpiredError as exc:
-        return {"valid": False, "reason": "expired", "message": str(exc) or "小红书登录已过期，请更新 Cookie。"}
-    except xhs_service.XHSFetchError as exc:
-        return {"valid": False, "reason": "error", "message": str(exc) or "小红书搜索失败，请稍后重试。"}
-    except Exception:
-        return {"valid": False, "reason": "error", "message": "检测失败，请检查网络和 Cookie 格式后重试。"}
+    return await _check_saved_xhs_cookie()
+
+
+@router.post("/xhs/import-cookie")
+async def import_xhs_cookie(payload: XhsCookieImportPayload):
+    normalized = xhs_service.normalize_xhs_cookie(payload.raw)
+    if not xhs_service.has_required_xhs_cookie_fields(normalized):
+        raise HTTPException(
+            status_code=422,
+            detail="未能识别出有效的小红书 Cookie（需包含 a1 和 web_session），请复制完整的 Cookie、请求头或 cURL 命令。",
+        )
+    updated = save_xhs_cookie(normalized)
+    return {"success": True, "data": updated, **await _check_saved_xhs_cookie()}
+
+
+@router.post("/xhs/login/start")
+async def start_xhs_login():
+    return await xhs_login_manager.start()
+
+
+@router.get("/xhs/login/status")
+async def get_xhs_login_status():
+    return xhs_login_manager.status()
+
+
+@router.post("/xhs/login/cancel")
+async def cancel_xhs_login():
+    return await xhs_login_manager.cancel()
 
 
 @router.put("")

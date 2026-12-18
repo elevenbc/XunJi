@@ -418,6 +418,22 @@ export interface XhsCookieStatus {
   message: string
 }
 
+export interface XhsLoginStatus {
+  session_id: string
+  status: 'idle' | 'launching' | 'waiting_login' | 'verifying' | 'completed' | 'failed' | 'cancelled'
+  message: string
+  valid?: boolean
+  settings?: Partial<BackendRuntimeSettings> | null
+}
+
+export interface XhsCookieImportResponse {
+  success: boolean
+  valid: boolean
+  reason?: string
+  message: string
+  data?: Partial<BackendRuntimeSettings>
+}
+
 export interface GuideImportRequest {
   city: string
   content: string

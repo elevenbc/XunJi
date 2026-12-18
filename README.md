@@ -78,6 +78,15 @@ if (!(Test-Path .env)) { Copy-Item .env.example .env }
 
 在 `frontend/.env` 填写高德 Web 端的 `VITE_AMAP_WEB_JS_KEY` 与 `VITE_AMAP_SECURITY_JS_CODE`。浏览器能看到构建时注入的值，请限制可用域名，不要在前端存放服务端密钥或 Cookie。保留空的 `VITE_API_BASE_URL`，运行 `npm run dev`，访问 [工作台](http://localhost:5173)。Vite 将 `/api` 代理到 8000 端口。
 
+### 更新小红书 Cookie（可选）
+
+在「工作台设置 → 小红书配置」中选择一种方式。
+
+- **一键扫码更新** 会在运行后端的电脑上打开已安装的 Edge 或 Chrome，无需下载 Chromium。已有登录有效时会自动更新。否则请在窗口中自行扫码并完成页面要求的验证。关闭设置或登录窗口可取消等待。
+- **剪贴板智能导入** 适用于没有桌面浏览器的后端。复制 Cookie、请求头、Copy as cURL 命令或 Cookie-Editor JSON 后点击导入。如果浏览器无法读取剪贴板，可手动粘贴。导入会将原文发送到当前后端，请仅使用可信后端。识别到完整字段后会先保存再验证。
+
+独立浏览器资料保存在 `backend/data/xhs_browser_profile/`，运行配置写入 `backend/runtime_settings.json`。两者都可能包含登录凭据，请勿分享或提交。
+
 ### Docker Compose
 
 在仓库根目录执行以下步骤。Compose 只需根目录配置，填写以上模型和高德参数。

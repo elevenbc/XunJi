@@ -6,6 +6,7 @@
 
 import json
 import re
+import shlex
 import threading
 import time
 from collections import OrderedDict
@@ -20,7 +21,7 @@ from ..config import get_settings
 from ..storage.knowledge_repository import KnowledgeRepository, merge_sources
 from .amap_service import get_amap_service
 from .knowledge_ingestion import ExtractionError, ingest_notes_into_kb, poi_evidence
-from .xhs_sign.sign_util import generate_request_params, generate_x_b3_traceid
+from .xhs_sign.sign_util import generate_request_params, generate_x_b3_traceid, trans_cookies
 
 _amap_geocode_warning_lock = threading.Lock()
 _amap_geocode_warning_keys: set[tuple[str, str]] = set()
@@ -50,41 +51,68 @@ class CityEvidence(dict):
 
 # ============ Cookie 处理 ============
 
-def normalize_xhs_cookie(cookie: str) -> str:
-    """兼容 Cookie 请求头字符串和浏览器导出的 JSON Cookie 列表。"""
-    normalized = cookie.strip()
-    if not normalized:
-        return normalized
-
-    if len(normalized) >= 2 and normalized[0] == normalized[-1] and normalized[0] in {"'", '"'}:
-        normalized = normalized[1:-1].strip()
-
-    cookie_items = None
-    if normalized.startswith("[") and normalized.endswith("]"):
-        try:
-            cookie_items = json.loads(normalized)
-        except json.JSONDecodeError:
-            cookie_items = None
-    elif normalized.startswith("{") and '"name"' in normalized and '"value"' in normalized:
-        try:
-            cookie_items = json.loads(f"[{normalized}]")
-        except json.JSONDecodeError:
-            cookie_items = None
-
-    if isinstance(cookie_items, list):
-        pairs = []
-        for item in cookie_items:
-            if not isinstance(item, dict):
+def _curl_cookie(command: str) -> str:
+    """只解析参数，绝不执行剪贴板命令或读取 -b 指向的文件。"""
+    command = re.sub(r"[\\^\x60][ \t]*\r?\n", " ", command)
+    if '^"' in command or re.search(r'\^[&^%]', command):
+        command = re.sub(r'\^(["&^%|<>])', r'\1', command)
+    command = re.sub(r"(?<=\s)\$'", "'", command.replace('\x60"', '"'))
+    try:
+        args = iter(shlex.split(command))
+        values = []
+        for arg in args:
+            flag, sep, value = arg.partition("=")
+            if flag not in ("-H", "--header", "-b", "--cookie"):
                 continue
-            name = str(item.get("name", "")).strip()
-            value = str(item.get("value", "")).strip()
-            if name:
-                pairs.append(f"{name}={value}")
-        if pairs:
-            logger.info("已将 JSON 格式的小红书 Cookie 转换为请求头字符串格式。")
-            return "; ".join(pairs)
+            if not sep:
+                value = next(args, "")
+            if flag in ("-H", "--header"):
+                key, colon, value = value.partition(":")
+                if not colon or key.strip().lower() != "cookie":
+                    continue
+            if "=" in value:
+                values.append(value.strip())
+        return "; ".join(values)
+    except ValueError:
+        return ""
 
-    return normalized
+
+def normalize_xhs_cookie(raw: str) -> str:
+    """从 Cookie-Editor、请求头或复制的 cURL 中提取单行 Cookie。"""
+    text = raw.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        text = text[1:-1].strip()
+    if text.startswith(("[", "{")):
+        try:
+            items = json.loads(text)
+        except json.JSONDecodeError:
+            return ""
+        if isinstance(items, dict):
+            items = [items]
+        text = "; ".join(
+            f"{item['name']}={item['value']}" for item in items
+            if isinstance(item, dict) and item.get("name") and item.get("value") is not None
+        )
+    elif re.match(r"(?i)^(?:curl(?:\.exe)?\s|(?:-H|-b|--header|--cookie)[ =])", text):
+        text = _curl_cookie(text)
+    else:
+        header = re.search(r"(?im)^[ \t]*cookie[ \t]*:[ \t]*(?:\r?\n[ \t]*)?([^\r\n]*)", text)
+        if header:
+            text = header.group(1)
+
+    if any(char in text for char in ("\r", "\n", "\0", "•")):
+        return ""
+    pairs = []
+    for part in text.split(";"):
+        key, sep, value = part.strip().partition("=")
+        if sep and key.strip():
+            pairs.append(f"{key.strip()}={value.strip()}")
+    return "; ".join(pairs)
+
+
+def has_required_xhs_cookie_fields(cookie_str: str) -> bool:
+    cookies = trans_cookies(cookie_str)
+    return bool(cookies.get("a1") and cookies.get("web_session"))
 
 
 # ============ 原生小红书 API 客户端 ============

@@ -36,6 +36,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        await settings_routes.xhs_login_manager.cancel()
         logger.info("{} 正在关闭", app.title)
 
 

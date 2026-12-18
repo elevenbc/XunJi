@@ -17,8 +17,10 @@ import type {
   TripPlanResponse,
   TripPlan,
   TripTaskEvent,
+  XhsCookieImportResponse,
   XhsCookieStatus,
   XhsIngestRequest,
+  XhsLoginStatus,
   XhsSearchResponse,
 } from '@/types'
 import { i18n } from '@/i18n'
@@ -211,6 +213,28 @@ export function fetchAttractionPhoto(name: string, city?: string): Promise<strin
 
 export async function testXhsCookie(baseURL?: string) {
   return (await apiClient.post<XhsCookieStatus>('/api/settings/test-xhs', null, { baseURL, timeout: 25000 })).data
+}
+
+export async function startXhsLogin(baseURL?: string): Promise<XhsLoginStatus> {
+  return (await apiClient.post<XhsLoginStatus>('/api/settings/xhs/login/start', null, { baseURL, timeout: 15000 })).data
+}
+
+export async function getXhsLoginStatus(baseURL?: string): Promise<XhsLoginStatus> {
+  const { data } = await apiClient.get<XhsLoginStatus>('/api/settings/xhs/login/status', { baseURL, timeout: 15000 })
+  if (data.status === 'completed') attractionPhotos.clear()
+  return data
+}
+
+export async function cancelXhsLogin(baseURL?: string): Promise<XhsLoginStatus> {
+  return (await apiClient.post<XhsLoginStatus>('/api/settings/xhs/login/cancel', null, { baseURL, timeout: 25000 })).data
+}
+
+export async function importXhsCookie(raw: string, baseURL?: string): Promise<XhsCookieImportResponse> {
+  const { data } = await apiClient.post<XhsCookieImportResponse>(
+    '/api/settings/xhs/import-cookie', { raw }, { baseURL, timeout: 25000 }
+  )
+  if (data.success) attractionPhotos.clear()
+  return data
 }
 
 export async function getBackendRuntimeSettings(baseURL?: string): Promise<BackendRuntimeSettings> {

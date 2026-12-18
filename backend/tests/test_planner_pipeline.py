@@ -25,6 +25,7 @@ from app.planner.response_parser import (
 from app.services.amap_service import AmapService
 from app.services.llm_service import AnthropicLLM, DirectOpenAILLM, LLMResponse, anthropic_http
 from app.services.xhs_service import XHSCookieExpiredError
+from test_domestic_planning import temporary_storage
 
 
 def request(*cities):
@@ -214,7 +215,10 @@ class ParserTests(unittest.TestCase):
 
 class PlannerTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.enterContext(patch.dict(os.environ, {"ENABLE_USER_MEMORY": "false", "TRIP_PLANNER_TIMEOUT": "180"}))
+        root = self.enterContext(temporary_storage())
+        self.enterContext(patch.dict(os.environ, {
+            "ENABLE_USER_MEMORY": "false", "TRIP_PLANNER_TIMEOUT": "180", "APP_DB_PATH": str(root / "app.db"),
+        }))
         self.xhs = self.enterContext(patch("app.services.xhs_service.search_xhs_attractions", return_value="公园"))
         self.maps = SimpleNamespace(aget_weather=AsyncMock(return_value=[]), asearch_poi=AsyncMock(return_value=[]))
         self.llm = SimpleNamespace(provider="openai-compatible", ainvoke=AsyncMock(
