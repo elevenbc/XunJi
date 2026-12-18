@@ -68,4 +68,58 @@ def initialize_database(db_path: Path | str) -> None:
                 create_time REAL,
                 last_access_time REAL
             );
+            CREATE TABLE IF NOT EXISTS knowledge_notes (
+                note_id TEXT PRIMARY KEY,
+                city TEXT NOT NULL,
+                source_kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL DEFAULT '',
+                raw_text TEXT NOT NULL,
+                keywords TEXT NOT NULL DEFAULT '',
+                fetched_at TEXT NOT NULL,
+                expires_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS knowledge_notes_city ON knowledge_notes(city);
+            CREATE TABLE IF NOT EXISTS knowledge_pois (
+                poi_key TEXT PRIMARY KEY,
+                city TEXT NOT NULL,
+                name TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT '景点',
+                zone TEXT NOT NULL DEFAULT '',
+                address TEXT NOT NULL DEFAULT '',
+                longitude REAL,
+                latitude REAL,
+                recommended_duration INTEGER NOT NULL DEFAULT 120,
+                summary TEXT NOT NULL DEFAULT '',
+                pitfalls TEXT NOT NULL DEFAULT '',
+                reservation_required INTEGER NOT NULL DEFAULT 0,
+                reservation_tips TEXT NOT NULL DEFAULT '',
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                sources_json TEXT NOT NULL DEFAULT '[]',
+                mention_count INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS knowledge_pois_city ON knowledge_pois(city);
+            CREATE TABLE IF NOT EXISTS knowledge_edges (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                city TEXT NOT NULL,
+                source_poi_key TEXT NOT NULL,
+                target_poi_key TEXT NOT NULL,
+                relation TEXT NOT NULL,
+                weight REAL NOT NULL DEFAULT 1.0,
+                evidence_note_id TEXT NOT NULL DEFAULT '',
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL,
+                UNIQUE(city, source_poi_key, target_poi_key, relation)
+            );
+            CREATE INDEX IF NOT EXISTS knowledge_edges_city ON knowledge_edges(city);
+            CREATE TABLE IF NOT EXISTS xhs_search_cache (
+                cache_key TEXT PRIMARY KEY,
+                city TEXT NOT NULL,
+                keywords TEXT NOT NULL,
+                response_text TEXT NOT NULL,
+                evidence_json TEXT NOT NULL,
+                fetched_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            );
         """)

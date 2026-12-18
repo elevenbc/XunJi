@@ -6,22 +6,22 @@
 
 import json
 import re
-import math
-import random
-import logging
 import threading
 import time
-from datetime import datetime, timedelta, timezone
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
-import requests
-import httpx
-from typing import List, Dict, Any, Optional
-from ..config import get_settings
-from .llm_service import get_llm
-from .xhs_sign.sign_util import generate_request_params, splice_str, generate_x_b3_traceid, trans_cookies
+from datetime import datetime, timezone
+from typing import Optional
 
-logger = logging.getLogger(__name__)
+import httpx
+import requests
+from loguru import logger
+
+from ..config import get_settings
+from ..storage.knowledge_repository import KnowledgeRepository, merge_sources
+from .amap_service import get_amap_service
+from .knowledge_ingestion import ExtractionError, ingest_notes_into_kb, poi_evidence
+from .xhs_sign.sign_util import generate_request_params, generate_x_b3_traceid
+
 _amap_geocode_warning_lock = threading.Lock()
 _amap_geocode_warning_keys: set[tuple[str, str]] = set()
 
@@ -69,7 +69,7 @@ def normalize_xhs_cookie(cookie: str) -> str:
             if name:
                 pairs.append(f"{name}={value}")
         if pairs:
-            print("已将 JSON 格式的小红书 Cookie 转换为请求头字符串格式。")
+            logger.info("已将 JSON 格式的小红书 Cookie 转换为请求头字符串格式。")
             return "; ".join(pairs)
 
     return normalized
@@ -242,21 +242,15 @@ def _geocode_amap_raw(address: str, city: str) -> Optional[dict]:
         with _amap_geocode_warning_lock:
             if warning_key not in _amap_geocode_warning_keys:
                 _amap_geocode_warning_keys.add(warning_key)
-                print(f"高德地理编码无结果 ({address}): status={data.get('status')} info={info}")
+                logger.warning("高德地理编码无结果 address={} status={} info={}", address, data.get("status"), info)
     except Exception as e:
-        print(f"高德地理编码查阅失败 ({address}): {e}")
+        logger.warning("高德地理编码查阅失败 address={} error={}", address, type(e).__name__)
 
     return None
 
 
 def geocode_amap(address: str, city: str, *, name_zh: str = "", name_en: str = "") -> Optional[dict]:
-    """统一地理编码入口 — 自动路由到 Google / 高德。
-
-    内部通过 map_dispatcher 判断当前活跃供应商，
-    并根据供应商自动选择最合适语言的地址进行编码：
-    - Google Maps: 优先使用英文名称 (name_en)
-    - 高德地图: 优先使用中文名称 (name_zh)
-    """
+    """兼容旧调用方，优先用景点中文名查询高德。"""
     from .map_dispatcher import geocode_unified
     return geocode_unified(address, city, address_zh=name_zh, address_en=name_en)
 
@@ -276,176 +270,137 @@ def get_note_detail_ssr(note_id: str) -> dict:
             state_json = json.loads(match.group(1).replace('undefined', 'null'))
             return state_json.get("note", {}).get("noteDetailMap", {}).get(note_id, {}).get("note", {})
     except Exception as e:
-        print(f"SSR详情提取失败 {note_id}: {e}")
+        logger.warning("SSR详情提取失败 note_id={} error={}", note_id, type(e).__name__)
     return {}
 
 
 # ============ 景点搜索核心函数 ============
 
-def search_xhs_attractions(city: str, keywords: str, language: str = "zh", evidence: Optional[dict] = None) -> str:
-    """
-    搜索小红书笔记，使用大模型极速提纯出结构化景点，
-    并静默拼装经纬度和真实图片，回传给Planner。
-
-    Args:
-        city: 城市名称
-        keywords: 搜索关键词
-        language: 目标输出语言 (zh/en/ja 等)
-    """
-    print(f"🔍 [XHS_SERVICE] 正在呼叫小红书 API 搜索: {city} {keywords}")
-    client = get_xhs_client()
-    query = f"{city} {keywords} 旅游 景点攻略"
-
+def _fetch_notes(city: str, keywords: str) -> list[dict]:
     try:
-        # 使用原生签名客户端搜索
-        res_json = client.search_notes(keyword=query)
-        items = res_json.get("data", {}).get("items", [])[:4]
-
-        combined_text = ""
-        source_notes = []
-        fetched_at = datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
-        for i, note in enumerate(items):
-            if note.get("model_type") == "note":
-                note_card = note.get("note_card", {})
-                title = note_card.get("display_title", "")
-
-                # 尝试通过原生 API 获取笔记详情
-                desc = ""
-                try:
-                    note_id = note.get("id", "")
-                    xsec_token = note.get("xsec_token", "")
-                    if note_id:
-                        detail_res = client.get_note_detail(note_id, xsec_token)
-                        detail_items = detail_res.get("data", {}).get("items", [])
-                        if detail_items:
-                            note_data = detail_items[0].get("note_card", {})
-                            desc = note_data.get("desc", "")
-                except Exception:
-                    # 降级到 SSR 抓取
-                    try:
-                        note_id = note.get("id", "")
-                        if note_id:
-                            detail = get_note_detail_ssr(note_id)
-                            desc = detail.get("desc", "")
-                    except Exception:
-                        desc = ""
-
-                combined_text += f"\n笔记{i+1}:\n标题: {title}\n正文内容: {desc}\n"
-                if note.get("id"):
-                    source_notes.append({"title": title or "小红书游记", "text": f"{title}\n{desc}",
-                        "url": f"https://www.xiaohongshu.com/explore/{note['id']}"})
-
-    except XHSCookieExpiredError:
-        raise
-    except (requests.Timeout, requests.ConnectionError) as e:
-        print(f"❌ 小红书网络请求失败: {e}")
-        raise XHSFetchError(f"访问小红书超时或网络不可达，请检查网络/代理后重试: {e}") from e
-    except Exception as e:
-        print(f"❌ 小红书接口抓取失败: {e}")
-        raise XHSFetchError(f"小红书数据抓取失败: {e}") from e
-
-    if not combined_text:
-        return f"未在小红书检索到关于 {city} {keywords} 的内容。"
-
-    # ======== 轻量级提取过程 ========
-    print(f"🧠 [XHS_SERVICE] 正在调用内联模型提纯小红书游记参数...")
-    llm = get_llm()
-
-    # 根据目标语言构建翻译附加指令
-    _lang = (language or "zh").strip().lower().split("-")[0]
-    _lang_names = {"en": "English", "ja": "Japanese", "ko": "Korean", "fr": "French", "de": "German", "es": "Spanish"}
-    if _lang != "zh" and _lang in _lang_names:
-        translation_instruction = f"""
-**极其重要的翻译要求:**
-目标语言为 {_lang_names[_lang]}。你必须将提取结果中的 "name", "reason", "reservation_tips" 字段的内容翻译为 {_lang_names[_lang]}。
-- "name" 字段使用目标语言 {_lang_names[_lang]} 的景点名称（例如中文"故宫博物院" → English "The Palace Museum"）。
-- "reason" 和 "reservation_tips" 也必须翻译为 {_lang_names[_lang]}。
-- "duration" 和 "reservation_required" 保持原始数值/布尔值不变。
-- **注意**: "name_zh" 必须始终保持简体中文名称，"name_en" 必须始终保持英文名称，不受目标语言影响！
-- 严格保持 JSON schema 格式不变！
-"""
-    else:
-        translation_instruction = ""
-
-    extract_prompt = f"""
-请从以下真实的素人小红书打卡游记中，提纯出真实存在的【游玩景点】。
-要求返回严格的 JSON 数组格式(哪怕只提取到了1个)，切勿返回除了JSON以外的任何冗余 markdown 文字！
-{translation_instruction}
-数组中每个对象必须包含以下字段:
-"name": 景点官方名称(用于前端展示，按目标语言填写；若目标语言为中文则与 name_zh 相同)
-"name_zh": 景点的中文简体名称(必须是简体中文，例如 "故宫博物院"。此字段始终为中文，不受目标语言影响)
-"name_en": 景点的英文名称(必须是英文，使用景点在国际上通用的官方英文名，例如 "The Palace Museum"。此字段始终为英文，不受目标语言影响)
-"reason": 小红书用户的真实评价/避坑指南
-"duration": 游玩时长(数字, 分钟)
-"reservation_required": 是否需要提前预约(布尔值 true/false)。请根据游记中提到的"需要预约"、"提前预约"、"抢票"、"约满"、"官方预约"等关键词判断，如果游记未提及则默认为 false
-"reservation_tips": 预约相关提示(字符串)。如果需要预约，请提取预约渠道、提前天数等具体信息；如果不需要预约则填空字符串
-
-**地理编码辅助字段说明:**
-name_zh 和 name_en 将分别用于不同地图服务商(高德/Google)的地理定位，请务必准确填写！
-- name_zh 必须是中文简体名称
-- name_en 必须是英文名称，优先使用国际通用的官方英文名
-
-游记杂文内容如下:
-{combined_text}
-
-JSON 返回示例:
-[
-  {{"name": "故宫博物院", "name_zh": "故宫博物院", "name_en": "The Palace Museum", "reason": "必去打卡，建议走中轴线。", "duration": 240, "reservation_required": true, "reservation_tips": "需要提前7天在故宫官网或微信小程序预约，每日限流8万人"}},
-  {{"name": "老君山金顶", "name_zh": "老君山金顶", "name_en": "Laojun Mountain Golden Summit", "reason": "网红打卡点，夜景绝美，必须坐索道上山。", "duration": 180, "reservation_required": false, "reservation_tips": ""}}
-]
-"""
-    try:
-        response = llm._client.chat.completions.create(
-            model=llm.model,
-            messages=[{"role": "user", "content": extract_prompt}],
-            temperature=0.1,
-        )
-        content = response.choices[0].message.content
-
-        json_match = re.search(r'\[.*\]', content, re.DOTALL)
-        if json_match:
-            extracted = json.loads(json_match.group())
-        else:
-            extracted = json.loads(content)
-
-        valid_items = [item for item in extracted if item.get("name")]
-
-        def _resolve_location(item: dict) -> Optional[dict]:
-            name = item["name"]
+        client = get_xhs_client()
+        result = client.search_notes(keyword=f"{city} {keywords} 旅游 景点攻略")
+        notes = []
+        fetched_at = datetime.now(timezone.utc).isoformat()
+        for item in result.get("data", {}).get("items", [])[:4]:
+            note_id = item.get("id")
+            if item.get("model_type") != "note" or not note_id:
+                continue
+            card = item.get("note_card") or {}
+            title = card.get("display_title") or card.get("title") or ""
+            desc = card.get("desc") or ""
             try:
-                return geocode_amap(
-                    name,
-                    city,
-                    name_zh=item.get("name_zh", name),
-                    name_en=item.get("name_en", name),
-                )
-            except Exception as geo_err:
-                print(f"地理编码异常 ({name}): {geo_err}")
-                return None
+                detail = client.get_note_detail(note_id, item.get("xsec_token", ""))
+                items = detail.get("data", {}).get("items", [])
+                if items:
+                    body = items[0].get("note_card") or {}
+                    title = title or body.get("title") or ""
+                    desc = body.get("desc") or desc
+            except (XHSCookieExpiredError, XHSFetchError):
+                raise
+            except Exception:
+                desc = get_note_detail_ssr(note_id).get("desc") or desc
+            text = f"{title}\n{desc}".strip()
+            if text:
+                notes.append({"note_id": note_id, "source_kind": "xhs", "title": title or "小红书游记",
+                              "text": text, "url": f"https://www.xiaohongshu.com/explore/{note_id}",
+                              "fetched_at": fetched_at})
+        return notes
+    except (XHSCookieExpiredError, XHSFetchError):
+        raise
+    except Exception as exc:
+        raise XHSFetchError("小红书数据抓取失败") from exc
 
-        locations: List[Optional[dict]] = []
-        if valid_items:
-            with ThreadPoolExecutor(max_workers=min(5, len(valid_items))) as pool:
-                locations = list(pool.map(_resolve_location, valid_items))
 
-        final_result = f"这是小红书热门精选游记的提取结果，附带确切坐标（图片由前端单独搜索获取）：\n"
-        for item, loc in zip(valid_items, locations):
-            if loc:
-                item["location"] = loc
-            if evidence is not None:
-                # 出处由真实抓取记录生成，且原文必须包含景点中文名。
-                original_name = item.get("name_zh") or item["name"]
-                sources = [{"kind": "xhs", "title": note["title"], "url": note["url"], "fetched_at": fetched_at}
-                    for note in source_notes if original_name in note["text"]]
-                evidence[item["name"]] = {"name_zh": original_name, "sources": sources, "location": loc}
-            final_result += json.dumps(item, ensure_ascii=False) + "\n"
+def _format_candidates(pois: list[dict], evidence: dict) -> str:
+    lines = []
+    for poi in pois:
+        name = poi["name"]
+        item = {"name": name, "name_zh": name, "location": evidence[name]["location"],
+                "duration": poi.get("recommended_duration", 120), "reason": poi.get("summary", "")}
+        for key in ("category", "zone", "address", "pitfalls", "reservation_required", "reservation_tips", "tags"):
+            if key in poi:
+                item[key] = poi[key]
+        lines.append(json.dumps(item, ensure_ascii=False))
+    return "\n".join(lines)
 
-        print(f"✅ [XHS_SERVICE] 小红书数据挖掘完毕，已装载进上下文。")
-        return final_result
 
-    except Exception as e:
-        print(f"❌ 大模型提纯小红书数据异常: {e}")
-        return "尝试提取小红书结构化数据失败，降级回常规处理。"
+def _merge_candidates(text: str, collected: dict, local: list[dict], evidence: dict) -> str:
+    """Keep the search ranking and append new city POIs once, including later imports."""
+    evidence.update(collected)
+    for name, item in poi_evidence(local).items():
+        if name in collected:
+            cached = collected[name]
+            item["location"] = item["location"] or cached.get("location")
+            item["sources"] = merge_sources(cached.get("sources", []), item["sources"])
+        evidence[name] = item
+
+    # Refresh overlapping JSON lines too, so coordinates and tips match the latest evidence.
+    by_name = {poi["name"]: poi for poi in local}
+    lines = []
+    for line in text.split("\n") if text else ():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            row = None  # Keep free-form cached text intact.
+        if isinstance(row, dict) and row.get("name") in by_name:
+            line = _format_candidates([by_name[row["name"]]], evidence)
+        lines.append(line)
+    extra = [poi for poi in local if poi["name"] not in collected]
+    if extra:
+        lines.append(_format_candidates(extra, evidence))
+    return "\n".join(lines)
+
+
+def _amap_candidates(city: str, keywords: str, evidence: dict) -> str:
+    hits = get_amap_service().search_poi(f"{keywords} 景点", city)
+    now = datetime.now(timezone.utc).isoformat()
+    candidates = []
+    for hit in hits:
+        name = hit.name
+        if name in evidence:
+            continue
+        source = {"kind": "amap", "title": f"高德地图 · {name}", "fetched_at": now,
+                  "url": f"https://www.amap.com/detail/{hit.id}" if hit.id else ""}
+        evidence[name] = {"name_zh": name, "sources": [source], "location": hit.location.model_dump()}
+        candidates.append({"name": name, "category": hit.type or "景点", "address": hit.address})
+    return _format_candidates(candidates, evidence)
+
+
+def search_xhs_attractions(city: str, keywords: str, language: str = "zh", evidence: Optional[dict] = None,
+                           *, repository: KnowledgeRepository | None = None) -> str:
+    """提供中文候选与可核验来源。行程的目标语言由规划器统一处理。"""
+    repository = repository or KnowledgeRepository()
+    if evidence is None:
+        evidence = {}
+    evidence.clear()
+    cached = repository.get_search_cache(city, keywords)
+    if cached:
+        return _merge_candidates(cached["response_text"], cached["evidence"], repository.list_pois(city), evidence)
+
+    if (get_settings().xhs_cookie or "").strip():
+        try:
+            notes = _fetch_notes(city, keywords)
+            result = ingest_notes_into_kb(city, notes, repository=repository, keywords=keywords)
+            if result["pois"]:
+                text = _format_candidates(result["pois"], result["evidence"])
+                repository.set_search_cache(city, keywords, text, result["evidence"], ttl_days=14)
+                return _merge_candidates(text, result["evidence"], repository.list_pois(city), evidence)
+        except XHSCookieExpiredError:
+            local = repository.list_pois(city)
+            if not local:
+                raise
+            logger.warning("小红书 Cookie 已过期，使用本地知识库 city={}", city)
+            return _merge_candidates("", {}, local, evidence)
+        except (XHSFetchError, ExtractionError) as exc:
+            logger.warning("小红书采集失败 city={} error={}", city, type(exc).__name__)
+
+    local = repository.list_pois(city)
+    if local:
+        logger.info("小红书不可用，使用本地知识库 city={}", city)
+        return _merge_candidates("", {}, local, evidence)
+    logger.info("本地知识库无结果，使用高德景点搜索 city={}", city)
+    return _amap_candidates(city, keywords, evidence)
 
 
 # ============ 景点搜图 ============
@@ -568,7 +523,7 @@ def _fetch_xhs_photo(keyword: str) -> str:
                     return first_img
 
     except Exception as e:
-        print(f"小红书单图抓取失败 ({keyword}): {e}")
+        logger.warning("小红书单图抓取失败 error={}", type(e).__name__)
     return ""
 
 

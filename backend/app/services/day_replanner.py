@@ -21,7 +21,7 @@ def merge_replanned_day(original: DayPlan, generated: DayPlan, evidence: dict) -
         }})
         previous = next((a for a in original.attractions if a.name == clean.name and a.location == clean.location), None)
         if previous:
-            clean.sources = [s.model_copy() for s in previous.sources if s.kind == "xhs"]
+            clean.sources = [s.model_copy() for s in previous.sources if s.kind in {"xhs", "note"}]
             clean.ticket_price_source = previous.ticket_price_source if clean.ticket_price == previous.ticket_price else "estimated"
         found = evidence.get(clean.name, {})
         if found:

@@ -78,7 +78,7 @@ class Location(BaseModel):
 
 class SourceReference(BaseModel):
     """由采集端记录的出处，不将模型生成的 URL 当作证据。"""
-    kind: Literal["xhs", "amap"]
+    kind: Literal["xhs", "amap", "note"]
     title: str
     url: str
     fetched_at: str
