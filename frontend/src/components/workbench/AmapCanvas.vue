@@ -153,8 +153,8 @@ onUnmounted(() => {
       <button class="chip" :aria-pressed="all" @click="all = true">全程景点</button>
       <span class="ml-auto text-xs muted">{{ all ? '全程' : 'Day ' + (trip.selectedDayIndex + 1) }} · {{ points.length }} 个坐标</span>
     </div>
-    <div class="relative min-h-0 flex-1 overflow-hidden rounded-xl bg-(--canvas)">
-      <div ref="canvas" class="absolute inset-0" aria-label="高德地图" />
+    <div class="relative min-h-[380px] flex-1 overflow-hidden rounded-xl bg-(--canvas)">
+      <div ref="canvas" class="h-full w-full" style="width: 100%; height: 100%" aria-label="高德地图" />
       <div v-if="!key || failed || !points.length" class="absolute inset-0 overflow-auto bg-(--canvas) p-4">
         <div class="mb-4 flex flex-wrap items-center gap-2">
           <MapPin class="accent" :size="20" />

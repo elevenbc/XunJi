@@ -107,7 +107,7 @@ onUnmounted(() => media?.removeEventListener('change', resize))
             <component :is="tab.icon" :size="16" />{{ tab.name }}
           </button>
         </nav>
-        <div class="min-h-0 flex-1">
+        <div class="flex min-h-0 flex-1 flex-col">
           <AmapCanvas v-if="panel === 'map'" @open-settings="$emit('open-settings')" />
           <TripGraphCanvas v-else-if="panel === 'graph'" />
           <BudgetWeatherPanel v-else />

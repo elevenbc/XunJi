@@ -100,8 +100,8 @@ watch([() => trip.selectedAttractionKey, () => trip.graphData, () => theme.theme
       <span class="badge">关系 {{ trip.graphData?.edges.length ?? 0 }}</span>
       <span class="badge" :class="{ 'danger bg-rose-50 dark:bg-rose-950/40': risks }">风险提示 {{ risks }}</span>
     </div>
-    <div class="relative min-h-0 flex-1 rounded-xl bg-(--canvas)">
-      <div ref="container" class="absolute inset-0" aria-label="行程语义图谱" />
+    <div class="relative min-h-[380px] flex-1 rounded-xl bg-(--canvas)">
+      <div ref="container" class="h-full w-full" style="width: 100%; height: 100%" aria-label="行程语义图谱" />
       <p v-if="!nodes.length || failed" class="absolute inset-0 grid place-items-center muted">
         {{ failed ? '图谱加载失败，请重试' : '暂无图谱，请检查当天安排后重试' }}
       </p>
