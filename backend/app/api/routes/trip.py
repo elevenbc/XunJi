@@ -12,6 +12,7 @@ from loguru import logger
 
 from ...agents.trip_planner_agent import get_trip_planner_agent
 from ...models.schemas import TripDayRequest, TripPlan, TripPlanResponse, TripRequest, TripSaveRequest
+from ...planner.route_optimizer import optimize_plan_routes
 from ...services.domestic_trip_service import DomesticMapClient, check_day, check_plan, recalculate_budget
 from ...services.knowledge_graph_service import build_knowledge_graph
 from ...services.task_manager import TripTaskManager
@@ -207,6 +208,21 @@ async def check_trip_day(plan_id: str, request: TripDayRequest):
     _saved_plan(plan_id, request.expected_revision)
     language = (task.get("request_payload") or {}).get("language", "zh")
     return _plan_response(plan, plan_id, saved.revision, language)
+
+
+@router.post("/plans/{plan_id}/optimize-route", response_model=TripPlanResponse, summary="预览减少折返后的行程")
+async def optimize_trip_route(plan_id: str, request: TripSaveRequest):
+    task, saved = _saved_plan(plan_id, request.expected_revision)
+    _validate_draft(request.plan, saved.data)
+    optimized, stats = optimize_plan_routes(request.plan)
+    optimized = await check_plan(optimized)
+    recalculate_budget(optimized)
+    _saved_plan(plan_id, request.expected_revision)
+    language = (task.get("request_payload") or {}).get("language", "zh")
+    result = _plan_response(optimized, plan_id, saved.revision, language)
+    result.message = (f"已优化路线顺序，预计减少折返 {stats['saved_km']:.1f} km（保存后生效）"
+                      if stats["saved_km"] > 0 else "当前路线已较顺路，无需调整")
+    return result
 
 
 @router.put("/plans/{plan_id}", response_model=TripPlanResponse, summary="保存编辑后的旅行计划")

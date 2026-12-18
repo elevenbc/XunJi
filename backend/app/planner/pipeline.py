@@ -22,6 +22,7 @@ from ..storage.database import get_default_db_path
 from ..storage.knowledge_repository import KnowledgeRepository
 from .prompts import PLANNER_SYSTEM_PROMPT, build_planner_user_prompt, format_hotel_context, format_weather_context
 from .response_parser import parse_trip_plan, repair_json_with_llm
+from .route_optimizer import optimize_plan_routes
 
 
 @dataclass
@@ -34,6 +35,9 @@ class PlanningMetrics:
     llm_latency_ms: int = 0
     fallbacks: list[str] = field(default_factory=list)
     graph_rag_hits: dict[str, int] = field(default_factory=dict)
+    route_distance_before_km: float = 0.0
+    route_distance_after_km: float = 0.0
+    route_saved_km: float = 0.0
 
     def record(self, response: LLMResponse) -> None:
         self.prompt_tokens += response.prompt_tokens
@@ -227,6 +231,11 @@ class DomesticTripPlanner:
                     )
                     plan = parse_trip_plan(fixed, request)
                 _attach_evidence(plan, request, evidence)
+            with metrics.stage("route_optimize"):
+                plan, route_stats = optimize_plan_routes(plan)
+                metrics.route_distance_before_km = route_stats["before_km"]
+                metrics.route_distance_after_km = route_stats["after_km"]
+                metrics.route_saved_km = route_stats["saved_km"]
             return plan
         finally:
             metrics.total_ms = round((perf_counter() - started) * 1000)
