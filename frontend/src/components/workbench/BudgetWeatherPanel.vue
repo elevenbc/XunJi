@@ -24,8 +24,8 @@ watch(items, draw)
     <div>
       <h2 class="heading mb-3"><Wallet />行程预算</h2>
       <div v-if="budget" class="grid gap-3 xl:grid-cols-[2fr_3fr]">
-        <div class="relative min-h-48">
-          <div ref="container" class="absolute inset-0" aria-label="预算占比" />
+        <div class="relative h-48 min-h-48">
+          <div ref="container" class="h-full w-full" style="width: 100%; height: 100%" aria-label="预算占比" />
           <div class="pointer-events-none absolute inset-0 grid place-content-center text-center">
             <span class="muted text-xs">总预算</span>
             <strong class="text-lg accent">¥{{ budget.total }}</strong>
