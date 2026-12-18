@@ -26,8 +26,22 @@ export function rememberTask(id?: string, form?: TripFormData) {
   write('tripstar.activeForm', form && JSON.stringify(form))
 }
 
+export function cachedTrip(id: string): TripPlanResponse | undefined {
+  if (id !== currentPlanId()) return
+  try {
+    const saved: TripPlanResponse | null = JSON.parse(read('tripPlanResponse') || 'null')
+    if (saved?.plan_id && saved.plan_id !== id) return
+    const data = saved?.data ?? JSON.parse(read('tripPlan') || 'null')
+    if (!Array.isArray(data?.days) || !data.days.length) return
+    return {
+      success: true, message: '', plan_id: id, data,
+      revision: saved?.revision ?? (Number(read('tripRevision:' + id)) || 1),
+      graph_data: saved?.graph_data ?? JSON.parse(read('graphData') || 'null') ?? undefined,
+    }
+  } catch { return }
+}
+
 export function cacheTrip(response: TripPlanResponse, id: string) {
-  rememberTask()
   write('tripPlanResponse')
   write('tripPlan')
   write('graphData')

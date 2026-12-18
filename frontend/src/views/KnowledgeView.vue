@@ -6,7 +6,8 @@ import {
 } from 'lucide-vue-next'
 import PageIntro from '@/components/layout/PageIntro.vue'
 import { useKnowledgeStore } from '@/stores/knowledge'
-import type { KnowledgePoi, SourceReference } from '@/types'
+import type { KnowledgePoi } from '@/types'
+import { sourceLink as link } from '@/utils/tripDetails'
 
 const CityGraph = defineAsyncComponent(() => import('@/components/knowledge/CityGraph.vue'))
 const store = useKnowledgeStore()
@@ -22,17 +23,6 @@ const tags = computed(() => [...new Set(pois.value.flatMap(poi => poi.tags))])
 const filtered = computed(() => pois.value.filter(poi =>
   (!category.value || poi.category === category.value) && (!tag.value || poi.tags.includes(tag.value))))
 const sourceNames = { xhs: '小红书', amap: '高德地图', note: '导入笔记' }
-
-function link(url: string, kind: SourceReference['kind'] = 'note') {
-  try {
-    const parsed = new URL(url)
-    if (!['https:', 'http:'].includes(parsed.protocol) || parsed.username || parsed.password) return
-    const host = (domain: string) => parsed.hostname === domain || parsed.hostname.endsWith('.' + domain)
-    if (kind === 'amap' && !host('amap.com')) return
-    if (kind === 'xhs' && !host('xiaohongshu.com') && !host('xhslink.com')) return
-    return parsed.href
-  } catch { /* Pasted notes may not have a public URL. */ }
-}
 
 const refresh = store.refreshCity
 

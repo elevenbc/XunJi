@@ -1,0 +1,97 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue'
+import { ArrowUp, ArrowDown, Clock3, ExternalLink, GripVertical, Lock, LockOpen, Trash2 } from 'lucide-vue-next'
+import type { Attraction, TripWarning } from '@/types'
+import { sourceLink, sourceNames, visitTime } from '@/utils/tripDetails'
+import type { DayEdit } from './dayEdits'
+
+const props = defineProps<{
+  stop: Attraction
+  index: number
+  count: number
+  dayIndex: number
+  active: boolean
+  busy: boolean
+  warnings?: TripWarning[]
+}>()
+const emit = defineEmits<{ select: []; edit: [edit: DayEdit] }>()
+const alerts = computed(() => props.warnings?.filter(w => w.attraction_index === props.index))
+const sources = computed(() => props.stop.sources?.map(s => ({ ...s, href: sourceLink(s.url, s.kind) })))
+const over = ref(false)
+
+function updateNumber(type: 'duration' | 'price', event: Event) {
+  const input = event.target as HTMLInputElement
+  if (!input.reportValidity() || !Number.isFinite(input.valueAsNumber)) {
+    input.value = String(type === 'duration' ? props.stop.visit_duration : props.stop.ticket_price ?? 0)
+    return
+  }
+  emit('edit', { type, index: props.index, value: input.valueAsNumber })
+}
+
+const dragType = 'application/x-trip-stop'
+function drag(event: DragEvent) {
+  if (!event.dataTransfer) return
+  event.dataTransfer.effectAllowed = 'move'
+  event.dataTransfer.setData(dragType, props.dayIndex + ':' + props.index)
+}
+function drop(event: DragEvent) {
+  over.value = false
+  const data = event.dataTransfer?.getData(dragType)
+  if (!data || props.busy) return
+  const [day, index] = data.split(':').map(Number)
+  if (day === props.dayIndex) emit('edit', { type: 'move', index, to: props.index })
+}
+</script>
+
+<template>
+  <article :data-stop="index" :aria-current="active ? 'step' : undefined"
+    class="relative cursor-pointer scroll-mt-20 rounded-2xl border bg-(--surface) p-4 shadow-xs sm:p-5"
+    :class="active || over ? 'border-teal-600 ring-2 ring-teal-500/20' : 'hover:border-teal-500/60'"
+    @click="emit('select')" @dragover.prevent="over = !busy" @dragleave="over = false" @drop.prevent="drop">
+    <div class="flex items-center gap-2">
+      <span class="grid size-7 shrink-0 place-items-center rounded-full bg-teal-600 text-sm font-bold text-white">{{ index + 1 }}</span>
+      <span class="badge tabular-nums"><Clock3 :size="13" />{{ visitTime(stop) || '时间待核实' }}</span>
+      <span v-if="stop.category" class="muted truncate text-xs">{{ stop.category }}</span>
+      <span class="muted ml-auto cursor-grab p-1 active:cursor-grabbing" :draggable="!busy"
+        title="拖动调整顺序" @dragstart="drag"><GripVertical :size="18" /></span>
+    </div>
+    <div class="mt-3 flex flex-wrap items-center gap-2">
+      <h3 class="text-lg font-semibold"><button class="text-left">{{ stop.name }}</button></h3>
+      <span v-if="stop.reservation_required" class="rounded-md bg-rose-50 px-2 py-1 text-xs danger dark:bg-rose-950/60"
+        :title="stop.reservation_tips">需预约</span>
+      <Lock v-if="stop.locked" :size="15" class="accent" />
+    </div>
+    <p v-if="stop.address" class="muted text-xs">{{ stop.address }}</p>
+    <p v-if="stop.description" class="mt-2 text-[13px]">{{ stop.description }}</p>
+    <p class="muted mt-2 text-xs leading-5">高德 · {{ stop.opening_hours?.weekly_text || '开放时间待核实' }}</p>
+    <p v-if="stop.reservation_tips" class="mt-1 text-[13px] accent">预约提示 · {{ stop.reservation_tips }}</p>
+    <p v-for="(w, n) in alerts" :key="n" class="warning mt-2">{{ w.message }}</p>
+    <div v-if="sources?.length" class="mt-3 flex flex-wrap items-center gap-2 text-xs">
+      <span class="muted">来源</span>
+      <template v-for="(source, n) in sources" :key="n">
+        <a v-if="source.href" class="badge hover:underline" :href="source.href" :title="source.title"
+          target="_blank" rel="noopener noreferrer" @click.stop>{{ sourceNames[source.kind] }}<ExternalLink :size="11" /></a>
+        <span v-else class="badge" :title="source.title">{{ sourceNames[source.kind] }}</span>
+      </template>
+    </div>
+    <fieldset :disabled="busy" class="mt-4 flex flex-wrap items-center gap-2 border-t pt-3 text-xs muted" @click.stop>
+      <label class="flex items-center gap-1">游览
+        <input type="number" min="1" max="1440" required class="field min-h-9 w-[4.5rem] px-1.5 py-1"
+          :value="stop.visit_duration" @change="updateNumber('duration', $event)" />分钟
+      </label>
+      <label class="flex items-center gap-1">门票 ¥
+        <input type="number" min="0" step="0.01" required class="field min-h-9 w-20 px-1.5 py-1"
+          :value="stop.ticket_price ?? 0" @change="updateNumber('price', $event)" />
+      </label>
+      <div class="ml-auto flex">
+        <button class="icon-btn" :class="{ 'accent bg-(--tint)': stop.locked }" :title="stop.locked ? '解锁' : '锁定'"
+          :aria-pressed="!!stop.locked" @click="emit('edit', { type: 'lock', index })">
+          <Lock v-if="stop.locked" :size="16" /><LockOpen v-else :size="16" />
+        </button>
+        <button class="icon-btn" title="上移" :disabled="index === 0" @click="emit('edit', { type: 'move', index, to: index - 1 })"><ArrowUp :size="16" /></button>
+        <button class="icon-btn" title="下移" :disabled="index === count - 1" @click="emit('edit', { type: 'move', index, to: index + 1 })"><ArrowDown :size="16" /></button>
+        <button class="icon-btn hover:text-rose-600" title="删除" :disabled="count <= 1" @click="emit('edit', { type: 'delete', index })"><Trash2 :size="16" /></button>
+      </div>
+    </fieldset>
+  </article>
+</template>

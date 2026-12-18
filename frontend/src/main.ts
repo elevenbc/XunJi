@@ -1,6 +1,5 @@
 import { createApp } from 'vue'
 import { createRouter, createWebHistory } from 'vue-router'
-import Antd from 'ant-design-vue'
 import { createPinia } from 'pinia'
 import './styles/main.css'
 import App from './App.vue'
@@ -22,7 +21,7 @@ const router = createRouter({
     {
       path: '/result',
       name: 'Result',
-      component: () => import('./views/Result.vue')
+      component: () => import('./views/TripWorkbenchView.vue')
     }
   ]
 })
@@ -31,7 +30,6 @@ const app = createApp(App)
 
 app.use(createPinia())
 app.use(router)
-app.use(Antd)
 app.use(i18n)
 
 app.mount('#app')

@@ -10,13 +10,13 @@ defineEmits<{ settings: [] }>()
 const { t } = useI18n()
 const theme = useThemeStore()
 const trip = useTripStore()
-const planId = computed(() => currentPlanId() || trip.planId)
+const planId = computed(() => trip.planId || currentPlanId())
 const links = [{ path: '/', title: 'app.planner' }, { path: '/knowledge', title: 'app.knowledge' }]
 </script>
 
 <template>
   <header class="sticky top-0 z-20 border-b border-slate-200 bg-white/90 backdrop-blur dark:border-slate-800 dark:bg-slate-900/90">
-    <div class="frame flex h-14 items-center gap-2 sm:gap-6 md:gap-10">
+    <div class="flex h-14 items-center gap-2 sm:gap-6 md:gap-10" :class="$route.name === 'Result' ? 'px-4 lg:px-6' : 'frame'">
       <RouterLink to="/" class="flex items-center gap-2.5 text-[17px] font-bold" :aria-label="t('app.title')">
         <span class="grid size-8 place-items-center rounded-[10px] bg-teal-600 text-white"><MapPinned :size="20" /></span>
         <span class="hidden sm:block">{{ t('app.title') }}</span>

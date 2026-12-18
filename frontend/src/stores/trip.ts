@@ -34,6 +34,7 @@ export const useTripStore = defineStore('trip', () => {
   const loading = ref(false)
   const saving = ref(false)
   const optimizing = ref(false)
+  const busy = computed(() => loading.value || saving.value || optimizing.value)
   const error = ref('')
   const history = ref<TripHistoryItem[]>([])
   const activeTask = ref<Progress | null>(null)
@@ -76,7 +77,7 @@ export const useTripStore = defineStore('trip', () => {
   }
 
   async function run<T>(flag: typeof loading, work: () => Promise<T>) {
-    if (loading.value || saving.value || optimizing.value) throw new Error('请等待当前操作完成')
+    if (busy.value) throw new Error('请等待当前操作完成')
     flag.value = true
     error.value = ''
     try { return await work() }
@@ -84,12 +85,14 @@ export const useTripStore = defineStore('trip', () => {
     finally { flag.value = false }
   }
 
-  function loadPlanById(id: string) {
+  function loadPlanById(id: string, signal?: AbortSignal) {
     return run(loading, async () => {
       try {
         const response = await api.resumeTripPlan(id, {
+          signal,
           onTaskEvent: ({ progress, stage, message }) => { activeTask.value = { progress, stage, message } },
         })
+        signal?.throwIfAborted()
         setTripResponse({ ...response, plan_id: response.plan_id || id })
         await loadRevisions()
       } finally { activeTask.value = null }
@@ -104,6 +107,7 @@ export const useTripStore = defineStore('trip', () => {
   function restore({ plan, graph }: Snapshot) {
     draftPlan.value = plan
     graphData.value = graph
+    if (!plan.days[selectedDayIndex.value]) selectedDayIndex.value = 0
     isEditing.value = true
     selectedAttractionKey.value = null
   }
@@ -162,8 +166,15 @@ export const useTripStore = defineStore('trip', () => {
       const result = await api.saveTripPlan(planId.value, snapshot().plan, revision.value)
       if (saved !== savedResponse.value) return result
       const next = { ...result, plan_id: result.plan_id || planId.value, revision: result.revision ?? revision.value + 1 }
-      if (draft === draftPlan.value) setTripResponse(next)
-      else {
+      if (draft === draftPlan.value) {
+        const day = selectedDayIndex.value
+        const key = selectedAttractionKey.value
+        setTripResponse(next)
+        if (next.data?.days[day]) {
+          selectedDayIndex.value = day
+          selectedAttractionKey.value = key
+        }
+      } else {
         requirePlan(next)
         savedResponse.value = clonePlan(next)
         revision.value = next.revision
@@ -175,7 +186,7 @@ export const useTripStore = defineStore('trip', () => {
 
   return {
     planId, savedResponse, draftPlan, graphData, revision, revisions, isEditing, undoStack, redoStack,
-    selectedDayIndex, selectedAttractionKey, loading, saving, optimizing, error, history, activeTask,
+    selectedDayIndex, selectedAttractionKey, loading, saving, optimizing, busy, error, history, activeTask,
     isDirty, canUndo, canRedo, currentDay, loadHistory, setTripResponse, loadPlanById, mutateDraft,
     undo, redo, resetDraft, selectAttraction, optimizeDraftRoute, checkDraftDay, replanDraftDay,
     saveDraft, loadRevisions, loadRevisionSnapshot,

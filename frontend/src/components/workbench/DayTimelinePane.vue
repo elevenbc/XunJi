@@ -1,0 +1,144 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { ArrowDown, BedDouble, CalendarDays, CloudSun, ListChecks, Sparkles, TrainFront, Utensils } from 'lucide-vue-next'
+import { useTripStore } from '@/stores/trip'
+import { errorMessage } from '@/services/errors'
+import { mealNames } from '@/utils/tripDetails'
+import AttractionCard from './AttractionCard.vue'
+import { editDay } from './dayEdits'
+
+const props = defineProps<{ visible: boolean }>()
+const trip = useTripStore()
+const day = computed(() => trip.currentDay)
+const index = computed(() => trip.selectedDayIndex)
+const forecast = computed(() => {
+  const matches = trip.draftPlan?.weather_info.filter(w => w.date === day.value?.date)
+  const city = day.value?.city || trip.draftPlan?.city
+  return matches?.find(w => w.city === city) ?? matches?.find(w => !w.city)
+})
+const panel = ref<HTMLElement>()
+const instruction = ref('')
+const expanded = ref(false)
+const progress = ref('')
+const message = ref('')
+const checking = ref(false)
+const allLocked = computed(() => day.value?.attractions.every(a => a.locked))
+const canCheck = computed(() => !trip.busy && !!trip.planId)
+
+function setStart(event: Event) {
+  const input = event.target as HTMLInputElement
+  if (!input.value) input.value = day.value?.start_time || '09:00'
+  else editDay(trip, { type: 'start', value: input.value })
+}
+
+watch(index, () => {
+  expanded.value = false
+  instruction.value = message.value = ''
+  if (panel.value) panel.value.scrollTop = 0
+  panel.value?.querySelector<HTMLElement>('[aria-pressed=true]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+}, { flush: 'post' })
+watch([() => trip.selectedAttractionKey, () => props.visible], ([key, visible]) => {
+  if (!key || !visible) return
+  panel.value?.querySelector('[aria-current=step]')?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
+}, { flush: 'post' })
+
+async function run(replan: boolean) {
+  if (!canCheck.value) return
+  const target = index.value
+  checking.value = !replan
+  message.value = ''
+  progress.value = replan ? '正在提交…' : '正在核对开放时间和路程…'
+  try {
+    if (replan) {
+      await trip.replanDraftDay(target, instruction.value, event => {
+        progress.value = event.message + ' · ' + event.progress + '%'
+      })
+      if (target === index.value) {
+        instruction.value = ''
+        expanded.value = false
+      }
+    } else await trip.checkDraftDay(target)
+    message.value = 'Day ' + (target + 1) + (replan ? ' 已重规划，保存后生效' : ' 检查完成')
+  } catch (error) { message.value = errorMessage(error) }
+  finally { progress.value = ''; checking.value = false }
+}
+</script>
+
+<template>
+  <section ref="panel" aria-label="每日时间轴" class="min-h-0 min-w-0 overflow-y-auto overscroll-contain px-1 pb-6">
+    <nav class="sticky top-0 z-10 flex gap-2 overflow-x-auto bg-(--canvas) py-3" aria-label="行程日期">
+      <button v-for="(d, i) in trip.draftPlan?.days" :key="d.date" class="chip min-h-10"
+        :aria-pressed="i === index" @click="trip.selectAttraction(i, null)">
+        <strong>Day {{ i + 1 }}</strong>
+        <span v-if="d.city" class="text-xs">{{ d.city }}</span>
+        <TrainFront v-if="d.is_transfer_day" :size="15" aria-label="转场日" />
+        <span v-if="d.warnings?.length" class="rounded-full px-1.5 text-xs text-white"
+          :class="d.warnings.some(w => w.severity === 'warning') ? 'bg-rose-600' : 'bg-amber-600'">{{ d.warnings.length }}</span>
+      </button>
+    </nav>
+
+    <template v-if="day">
+      <div class="panel mb-4 space-y-3 p-4 sm:p-5">
+        <div class="flex flex-wrap items-center gap-2">
+          <h2 class="heading"><CalendarDays />{{ day.date }}</h2>
+          <span v-if="forecast" class="badge"><CloudSun :size="16" />{{ forecast.day_weather }} {{ forecast.night_temp }}–{{ forecast.day_temp }}°C</span>
+          <span class="muted ml-auto text-xs">{{ day.attractions.length }} 个景点</span>
+        </div>
+        <p v-if="day.transfer_info" class="accent">{{ day.transfer_info }}</p>
+        <p v-if="day.description" class="muted text-[13px]">{{ day.description }}</p>
+        <div class="flex flex-wrap items-center gap-2">
+          <label class="flex items-center gap-2 text-[13px]">出发
+            <input type="time" class="field w-auto px-2" :disabled="trip.busy" :value="day.start_time || '09:00'"
+              @change="setStart" />
+          </label>
+          <button class="secondary text-[13px]" :disabled="!canCheck" @click="run(false)">
+            <ListChecks :size="16" />{{ checking ? '检查中…' : '检查当天安排' }}
+          </button>
+          <button class="chip min-h-10" :aria-pressed="expanded" @click="expanded = !expanded">
+            <Sparkles :size="15" />单日 AI 重规划
+          </button>
+        </div>
+        <form v-if="expanded" class="space-y-2 rounded-xl bg-(--canvas) p-3" @submit.prevent="run(true)">
+          <p class="muted text-xs">{{ allLocked ? '请先解锁至少一个景点。' : '保留已锁定景点的位置、酒店和餐饮。' }}</p>
+          <input v-model.trim="instruction" class="field" maxlength="2000" aria-label="重规划要求" placeholder="例如，减少步行，增加博物馆" />
+          <button class="primary" :disabled="!canCheck || allLocked || !instruction">开始重规划</button>
+        </form>
+        <p v-if="progress || message" role="status" class="accent text-[13px]">{{ progress || message }}</p>
+        <p v-if="day.schedule_stale" class="warning">安排已变更，请重新检查当天时间和路程。</p>
+        <div v-if="day.warnings?.length" class="warning space-y-1">
+          <strong>当日提醒 · {{ day.warnings.length }}</strong>
+          <div v-for="(w, n) in day.warnings" :key="n">
+            <button v-if="w.attraction_index != null" class="text-left underline underline-offset-2"
+              @click="trip.selectAttraction(index, w.attraction_index)">{{ w.message }}</button>
+            <span v-else>{{ w.message }}</span>
+          </div>
+        </div>
+      </div>
+
+      <ol>
+        <li v-for="(stop, i) in day.attractions" :key="index + ':' + i + ':' + stop.name">
+          <div v-if="i" class="ml-8 flex items-center gap-2 border-l border-dashed border-teal-500/60 py-3 pl-4 text-xs muted">
+            <ArrowDown :size="14" />{{ stop.travel_minutes != null ? '路程 ' + stop.travel_minutes + ' 分钟' : '路程待核实' }}
+          </div>
+          <AttractionCard :stop="stop" :index="i" :day-index="index" :count="day.attractions.length" :busy="trip.busy"
+            :active="trip.selectedAttractionKey === index + ':' + i" :warnings="day.warnings"
+            @select="trip.selectAttraction(index, i)" @edit="editDay(trip, $event)" />
+        </li>
+      </ol>
+      <div class="mt-4 grid gap-3 sm:grid-cols-2">
+        <article class="panel space-y-2 p-4 sm:p-4">
+          <h3 class="heading text-base"><BedDouble />当日住宿</h3>
+          <p>{{ day.hotel?.name || day.accommodation || '待安排' }}</p>
+          <p class="muted text-xs">{{ day.hotel?.address }} {{ day.hotel?.price_range }}</p>
+        </article>
+        <article class="panel space-y-2 p-4 sm:p-4">
+          <h3 class="heading text-base"><Utensils />餐饮</h3>
+          <p v-for="(meal, n) in day.meals" :key="n" class="text-[13px]">
+            <span class="mr-2 muted">{{ mealNames[meal.type] }}</span>{{ meal.name }}
+          </p>
+          <p v-if="!day.meals.length" class="muted">待安排</p>
+        </article>
+      </div>
+    </template>
+  </section>
+</template>

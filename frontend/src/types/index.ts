@@ -204,7 +204,7 @@ export interface RuntimeSettings {
 export interface GraphNode {
   node_type?: string
   day_index?: number
-  attraction_index?: number
+  attraction_index?: number | null
   has_warning?: boolean
   warnings?: string[]
   reservation_required?: boolean

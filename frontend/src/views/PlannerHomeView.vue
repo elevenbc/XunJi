@@ -64,6 +64,7 @@ async function generate(payload?: TripFormData) {
     if (signal.aborted) return
     const id = response.plan_id || pending
     trip.setTripResponse({ ...response, plan_id: id })
+    rememberTask()
     cacheTrip({ ...response, plan_id: id }, id)
     await router.push({ name: 'Result', query: { plan_id: id } })
   } catch (e) {

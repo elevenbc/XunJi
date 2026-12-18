@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { createSSRApp } from 'vue'
+import { createSSRApp, h } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { createPinia } from 'pinia'
@@ -17,7 +17,7 @@ async function setup(path: string) {
     routes: [
       { path: '/', name: 'Home', component: PlannerHomeView },
       { path: '/knowledge', name: 'Knowledge', component: KnowledgeView },
-      { path: '/result', name: 'Result', component: { render: () => 'legacy' } },
+      { path: '/result', name: 'Result', component: { render: () => h('section', '行程内容') } },
     ],
   })
   const pinia = createPinia()
@@ -29,7 +29,7 @@ async function setup(path: string) {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('workbench rendering', () => {
-  it('shows a Chinese planner and links to the cached legacy plan', async () => {
+  it('shows a Chinese planner and links to the cached plan', async () => {
     const entries = new Map<string, string>()
     vi.stubGlobal('sessionStorage', {
       getItem: (key: string) => entries.get(key),
@@ -71,11 +71,12 @@ describe('workbench rendering', () => {
     expect(html).not.toMatch(/javascript:alert|<script>|amap.com.invalid/)
   })
 
-  it('excludes the workbench shell from the result route', async () => {
+  it('keeps the shared header on the full-width result route', async () => {
     const { app } = await setup('/result')
     const html = await renderToString(app)
-    expect(html).toContain('legacy')
-    expect(html).not.toContain('<header')
+    expect(html).toContain('<main class="w-full">')
+    expect(html).toContain('行程内容')
+    expect(html).toContain('<header')
   })
 
   it('can open settings before the backend responds', async () => {

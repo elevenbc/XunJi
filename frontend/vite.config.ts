@@ -9,10 +9,18 @@ export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '')
   const amapSecurityJsCode = env.VITE_AMAP_SECURITY_JS_CODE || ''
 
+  const vuePlugin = vue()
+  if (mode === 'test' && typeof vuePlugin.transform === 'function') {
+    const originalTransform = vuePlugin.transform
+    vuePlugin.transform = function (code, id, options) {
+      return originalTransform.call(this, code, id, options ? { ...options, ssr: false } : options)
+    }
+  }
+
   return {
     test: { pool: 'threads' },
     plugins: [
-      vue(),
+      vuePlugin,
       tailwindcss(),
       {
         // Vite 的 %VAR% 替换在变量未定义时会保留占位符原文。
@@ -34,9 +42,7 @@ export default defineConfig(({ mode }) => {
           manualChunks(id: string) {
             if (!id.includes('node_modules')) return
             if (id.includes('echarts') || id.includes('zrender')) return 'echarts'
-            if (id.includes('html2canvas')) return 'html2canvas'
-            if (id.includes('swiper')) return 'swiper'
-            if (id.includes('amap-jsapi-loader') || id.includes('@googlemaps')) return 'maps'
+            if (id.includes('amap-jsapi-loader')) return 'maps'
           },
         },
       },

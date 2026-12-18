@@ -9,6 +9,8 @@ import type {
   KnowledgeFilters,
   PlanRevisionSummary,
   RuntimeSettings,
+  TripChatRequest,
+  TripChatResponse,
   TripFormData,
   TripHistoryItem,
   TripPlanResponse,
@@ -382,21 +384,34 @@ export function resumeTripPlan(taskId: string, options?: GenerateTripPlanOptions
   return trackTask(taskId, options)
 }
 
-const tripEditError = (error: any): Error => {
-  const detail = error.response?.data?.detail
-  return new Error(typeof detail === 'string' ? detail : '操作失败，请检查行程数据后重试。')
+export async function askTrip(payload: TripChatRequest, signal?: AbortSignal) {
+  const ask = (path: string) => apiClient.post<TripChatResponse>(path, payload, { signal })
+  try {
+    return (await ask('/api/chat')).data
+  } catch (error) {
+    // Older deployments expose the same contract under /ask.
+    if (!axios.isAxiosError(error) || ![404, 405].includes(error.response?.status ?? 0)) throw error
+    return (await ask('/api/chat/ask')).data
+  }
+}
+
+const tripEditError = (error: unknown): Error => {
+  const response = axios.isAxiosError(error) ? error.response : undefined
+  const detail = response?.data?.detail
+  return Object.assign(new Error(typeof detail === 'string' ? detail : '操作失败，请检查行程数据后重试。'),
+    { status: response?.status })
 }
 
 export async function saveTripPlan(planId: string, plan: TripPlan, revision: number): Promise<TripPlanResponse> {
   try {
-    const response = await apiClient.put(`/api/trip/plans/${planId}`, { plan, expected_revision: revision })
+    const response = await apiClient.put(planPath(planId), { plan, expected_revision: revision })
     return response.data
   } catch (error) { throw tripEditError(error) }
 }
 
 export async function checkTripDay(planId: string, plan: TripPlan, dayIndex: number, revision: number): Promise<TripPlanResponse> {
   try {
-    const response = await apiClient.post(`/api/trip/plans/${planId}/check-day`, {
+    const response = await apiClient.post(`${planPath(planId)}/check-day`, {
       plan, day_index: dayIndex, expected_revision: revision,
     }, { timeout: 120000 })
     return response.data
@@ -409,7 +424,7 @@ export async function replanTripDay(
 ): Promise<TripPlanResponse> {
   let task: SubmitTripPlanResponse
   try {
-    const response = await apiClient.post(`/api/trip/plans/${planId}/replan-day`, {
+    const response = await apiClient.post(`${planPath(planId)}/replan-day`, {
       plan, day_index: dayIndex, instruction, expected_revision: revision,
     })
     task = response.data
