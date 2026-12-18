@@ -47,9 +47,6 @@ RUN pip install --no-cache-dir -r requirements.txt -i https://mirrors.aliyun.com
 # 安装 gunicorn + uvicorn worker
 RUN uv pip install --system --no-cache gunicorn "uvicorn[standard]" -i https://mirrors.aliyun.com/pypi/simple/
 
-# 预下载 amap-mcp-server（避免首次请求时下载导致超时）
-RUN uvx amap-mcp-server --help || true
-
 # 复制后端代码并安装 Node.js 依赖
 COPY backend/ ./backend/
 RUN cd backend && npm install --registry=https://registry.npmmirror.com

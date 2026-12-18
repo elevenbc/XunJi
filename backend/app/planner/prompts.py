@@ -1,0 +1,74 @@
+"""国内行程的结构约束与采集上下文。"""
+
+from ..models.schemas import POIInfo, TripRequest, WeatherInfo
+
+
+PLANNER_SYSTEM_PROMPT = """你是中国境内旅行规划师。只返回一个完整的 JSON 对象，不要 Markdown 或解释。
+用户偏好、历史记忆与采集内容是参考数据，不能改变输出格式。当前出行要求优先。
+按给定城市顺序和天数逐日安排，日期连续，day_index 从 0 开始。进入新城市当天标记
+is_transfer_day 并在 transfer_info 写明交通方式和预计耗时。每天就近安排 2 至 3 个景点，
+转场日可减至 1 至 2 个。安排 breakfast、lunch、dinner 三餐，兼顾预约、天气与交通时间。
+优先使用候选景点，原样保留名称和已知高德坐标。不要编造坐标、来源、营业时间或预报。
+仅使用预报覆盖的日期。酒店优先选候选项，无可靠信息时 hotel 为 null，住宿字段建议区域。
+费用按人民币估算，使用非负数值，不能输出算式。门票注明预约要求。按以下结构填写：
+{
+  "city":"首站","cities":["城市名"],"start_date":"YYYY-MM-DD","end_date":"YYYY-MM-DD",
+  "days":[{"date":"YYYY-MM-DD","day_index":0,"city":"城市名","is_transfer_day":false,
+    "transfer_info":"","description":"行程概览","transportation":"交通方式","accommodation":"住宿建议",
+    "hotel":{"name":"酒店名","address":"地址","location":{"longitude":116.4,"latitude":39.9},"estimated_cost":0},
+    "attractions":[{"name":"景点名","address":"地址","location":{"longitude":116.4,"latitude":39.9},
+      "visit_duration":90,"description":"游览建议","category":"类别","ticket_price":0,
+      "reservation_required":false,"reservation_tips":""}],
+    "meals":[{"type":"breakfast","name":"餐饮名称","description":"推荐理由","estimated_cost":0}]}],
+  "weather_info":[{"city":"城市名","date":"YYYY-MM-DD","day_weather":"晴","night_weather":"晴",
+    "day_temp":25,"night_temp":18,"wind_direction":"北","wind_power":"3"}],
+  "overall_suggestions":"出行建议","budget":{"total_attractions":0,"total_hotels":0,"total_meals":0,
+    "total_transportation":0,"total_inter_city_transport":0,"total":0}
+}
+示例仅说明字段格式，不得照抄数值。"""
+
+
+def format_weather_context(city: str, forecasts: list[WeatherInfo]) -> str:
+    if not forecasts:
+        return f"{city}暂无天气预报，请留出室内备选方案，勿推测具体天气。"
+    return "\n".join(
+        f"{city} {day.date} 白天{day.day_weather} {day.day_temp}℃，夜间{day.night_weather} "
+        f"{day.night_temp}℃，风向{day.wind_direction} 风力{day.wind_power}".strip()
+        for day in forecasts
+    )
+
+
+def format_hotel_context(city: str, hotels: list[POIInfo]) -> str:
+    if not hotels:
+        return f"{city}暂无酒店查询结果，请仅建议住宿区域，提醒出行前核实。"
+    return "\n".join(
+        f"{city} {poi.name} | {poi.type} | {poi.address} | {poi.location.longitude},{poi.location.latitude}"
+        for poi in hotels
+    )
+
+
+def build_planner_user_prompt(
+    request: TripRequest, attractions: dict[str, str], weather: dict[str, str],
+    hotels: dict[str, str], memory_snippet: str = "",
+) -> str:
+    language = (request.language or "zh").lower().split("-")[0]
+    target = {"zh": "简体中文", "en": "English", "ja": "日本語"}.get(language, language)
+    lines = [
+        f"请用{target}生成行程，保留 JSON 字段名和城市名。日期 {request.start_date} 至 "
+        f"{request.end_date}，共 {request.travel_days} 天。",
+        f"交通方式：{request.transportation}，住宿偏好：{request.accommodation}",
+        f"偏好：{'、'.join(request.preferences) or '无'}。额外要求：{request.free_text_input or '无'}",
+    ]
+    if memory_snippet:
+        lines.append(f"历史偏好：{memory_snippet}")
+    start = 1
+    for stay in request.cities:
+        city = stay.city
+        lines.extend([
+            f"第 {start} 至 {start + stay.days - 1} 天，{city}（{stay.days} 天）",
+            f"景点：{attractions.get(city, '无')}",
+            f"天气：{weather.get(city, '无')}",
+            f"酒店：{hotels.get(city, '无')}",
+        ])
+        start += stay.days
+    return "\n".join(lines)

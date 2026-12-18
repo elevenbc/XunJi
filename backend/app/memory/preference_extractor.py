@@ -1,7 +1,6 @@
 """从用户需求 + 生成行程中提取稳定旅行偏好并打分
 
-复用项目 chat_service 的 LLM 直连方式（httpx 调用 OpenAI 兼容接口），
-不依赖 hello_agents 的 Agent 机制，避免额外开销。
+复用项目 chat_service 的 LLM 直连方式（httpx 调用 OpenAI 兼容接口）。
 """
 import json
 import os

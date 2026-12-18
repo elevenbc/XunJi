@@ -1,275 +1,202 @@
-"""高德地图MCP服务封装"""
+"""高德 Web 服务。失败时返回空结果，不记录带有密钥的 URL 或响应。"""
 
-from typing import List, Dict, Any, Optional
-from hello_agents.tools import MCPTool
+import asyncio
+import logging
+import math
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+
+import httpx
+from loguru import logger
+
 from ..config import get_settings
 from ..models.schemas import Location, POIInfo, WeatherInfo
 
-# 全局MCP工具实例
-_amap_mcp_tool = None
+# 复用根证书，HTTP 连接仍由各自事件循环内的客户端管理。
+_TLS = httpx.create_ssl_context(trust_env=False)
 
 
-def get_amap_mcp_tool() -> MCPTool:
-    """
-    获取高德地图MCP工具实例(单例模式)
-    
-    Returns:
-        MCPTool实例
-    """
-    global _amap_mcp_tool
-    
-    if _amap_mcp_tool is None:
-        settings = get_settings()
-        
-        if not settings.vite_amap_web_key:
-            raise ValueError("高德地图 API Key 未配置，请先在前端设置页完成配置")
-        
-        # 创建MCP工具
-        _amap_mcp_tool = MCPTool(
-            name="amap",
-            description="高德地图服务,支持POI搜索、路线规划、天气查询等功能",
-            server_command=["uvx", "amap-mcp-server"],
-            env={"AMAP_MAPS_API_KEY": settings.vite_amap_web_key},
-            auto_expand=True  # 自动展开为独立工具
+def _redact_amap_url(record: logging.LogRecord) -> bool:
+    # httpx 在 INFO 级别自动记录请求 URL，包括查询参数中的 key。
+    if isinstance(record.args, tuple):
+        record.args = tuple(
+            arg.copy_with(query=None) if isinstance(arg, httpx.URL) and arg.host == "restapi.amap.com" else arg
+            for arg in record.args
         )
-        
-        print(f"✅ 高德地图MCP工具初始化成功")
-        print(f"   工具数量: {len(_amap_mcp_tool._available_tools)}")
-        
-        # 打印可用工具列表
-        if _amap_mcp_tool._available_tools:
-            print("   可用工具:")
-            for tool in _amap_mcp_tool._available_tools[:5]:  # 只打印前5个
-                print(f"     - {tool.get('name', 'unknown')}")
-            if len(_amap_mcp_tool._available_tools) > 5:
-                print(f"     ... 还有 {len(_amap_mcp_tool._available_tools) - 5} 个工具")
-    
-    return _amap_mcp_tool
+    return True
+
+
+logging.getLogger("httpx").addFilter(_redact_amap_url)
+
+
+def _sync(coro):
+    """兼容同步调用者，包括在已有事件循环中调用的旧接口。"""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def _city(city: str) -> str:
+    return city.rsplit("-", 1)[-1].strip()
+
+
+def _location(value: str) -> Location | None:
+    try:
+        lon, lat = map(float, value.split(","))
+        if -180 <= lon <= 180 and -90 <= lat <= 90:
+            return Location(longitude=lon, latitude=lat)
+    except (AttributeError, ValueError, TypeError):
+        pass
+    return None
+
+
+def _rows(data: dict, key: str) -> list[dict]:
+    rows = data.get(key) if isinstance(data, dict) else None
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
 
 
 class AmapService:
-    """高德地图服务封装类"""
-    
-    def __init__(self):
-        """初始化服务"""
-        self.mcp_tool = get_amap_mcp_tool()
-    
-    def search_poi(self, keywords: str, city: str, citylimit: bool = True) -> List[POIInfo]:
-        """
-        搜索POI
-        
-        Args:
-            keywords: 搜索关键词
-            city: 城市
-            citylimit: 是否限制在城市范围内
-            
-        Returns:
-            POI信息列表
-        """
-        try:
-            # 调用MCP工具
-            result = self.mcp_tool.run({
-                "action": "call_tool",
-                "tool_name": "maps_text_search",
-                "arguments": {
-                    "keywords": keywords,
-                    "city": city,
-                    "citylimit": str(citylimit).lower()
-                }
-            })
-            
-            # 解析结果
-            # 注意: MCP工具返回的是字符串,需要解析
-            # 这里简化处理,实际应该解析JSON
-            print(f"POI搜索结果: {result[:200]}...")  # 打印前200字符
-            
-            # TODO: 解析实际的POI数据
-            return []
-            
-        except Exception as e:
-            print(f"❌ POI搜索失败: {str(e)}")
-            return []
-    
-    def get_weather(self, city: str) -> List[WeatherInfo]:
-        """
-        查询天气
-        
-        Args:
-            city: 城市名称
-            
-        Returns:
-            天气信息列表
-        """
-        try:
-            # 调用MCP工具
-            result = self.mcp_tool.run({
-                "action": "call_tool",
-                "tool_name": "maps_weather",
-                "arguments": {
-                    "city": city
-                }
-            })
-            
-            print(f"天气查询结果: {result[:200]}...")
-            
-            # TODO: 解析实际的天气数据
-            return []
-            
-        except Exception as e:
-            print(f"❌ 天气查询失败: {str(e)}")
-            return []
-    
-    def plan_route(
-        self,
-        origin_address: str,
-        destination_address: str,
-        origin_city: Optional[str] = None,
-        destination_city: Optional[str] = None,
-        route_type: str = "walking"
-    ) -> Dict[str, Any]:
-        """
-        规划路线
-        
-        Args:
-            origin_address: 起点地址
-            destination_address: 终点地址
-            origin_city: 起点城市
-            destination_city: 终点城市
-            route_type: 路线类型 (walking/driving/transit)
-            
-        Returns:
-            路线信息
-        """
-        try:
-            # 根据路线类型选择工具
-            tool_map = {
-                "walking": "maps_direction_walking_by_address",
-                "driving": "maps_direction_driving_by_address",
-                "transit": "maps_direction_transit_integrated_by_address"
-            }
-            
-            tool_name = tool_map.get(route_type, "maps_direction_walking_by_address")
-            
-            # 构建参数
-            arguments = {
-                "origin_address": origin_address,
-                "destination_address": destination_address
-            }
-            
-            # 公共交通需要城市参数
-            if route_type == "transit":
-                if origin_city:
-                    arguments["origin_city"] = origin_city
-                if destination_city:
-                    arguments["destination_city"] = destination_city
-            else:
-                # 其他路线类型也可以提供城市参数提高准确性
-                if origin_city:
-                    arguments["origin_city"] = origin_city
-                if destination_city:
-                    arguments["destination_city"] = destination_city
-            
-            # 调用MCP工具
-            result = self.mcp_tool.run({
-                "action": "call_tool",
-                "tool_name": tool_name,
-                "arguments": arguments
-            })
-            
-            print(f"路线规划结果: {result[:200]}...")
-            
-            # TODO: 解析实际的路线数据
+    def __init__(self, api_key: str | None = None):
+        self.api_key = (get_settings().vite_amap_web_key if api_key is None else api_key).strip()
+
+    async def _get(self, path: str, **params) -> dict:
+        if not self.api_key:
             return {}
-            
-        except Exception as e:
-            print(f"❌ 路线规划失败: {str(e)}")
-            return {}
-    
-    def geocode(self, address: str, city: Optional[str] = None) -> Optional[Location]:
-        """
-        地理编码(地址转坐标)
-
-        Args:
-            address: 地址
-            city: 城市
-
-        Returns:
-            经纬度坐标
-        """
         try:
-            arguments = {"address": address}
-            if city:
-                arguments["city"] = city
-
-            result = self.mcp_tool.run({
-                "action": "call_tool",
-                "tool_name": "maps_geo",
-                "arguments": arguments
-            })
-
-            print(f"地理编码结果: {result[:200]}...")
-
-            # TODO: 解析实际的坐标数据
-            return None
-
-        except Exception as e:
-            print(f"❌ 地理编码失败: {str(e)}")
-            return None
-
-    def get_poi_detail(self, poi_id: str) -> Dict[str, Any]:
-        """
-        获取POI详情
-
-        Args:
-            poi_id: POI ID
-
-        Returns:
-            POI详情信息
-        """
-        try:
-            result = self.mcp_tool.run({
-                "action": "call_tool",
-                "tool_name": "maps_search_detail",
-                "arguments": {
-                    "id": poi_id
-                }
-            })
-
-            print(f"POI详情结果: {result[:200]}...")
-
-            # 解析结果并提取图片
-            import json
-            import re
-
-            # 尝试从结果中提取JSON
-            json_match = re.search(r'\{.*\}', result, re.DOTALL)
-            if json_match:
-                data = json.loads(json_match.group())
+            async with httpx.AsyncClient(timeout=10, trust_env=False, verify=_TLS) as client:
+                response = await client.get(
+                    f"https://restapi.amap.com/{path}", params={**params, "key": self.api_key}
+                )
+                response.raise_for_status()
+                data = response.json()
+            if isinstance(data, dict) and str(data.get("status")) == "1":
                 return data
+            logger.warning("AMap returned an error for {}", path)
+        except (httpx.HTTPError, ValueError, OSError) as exc:
+            logger.warning("AMap request failed endpoint={} error={}", path, type(exc).__name__)
+        return {}
 
-            return {"raw": result}
+    async def asearch_poi(self, keywords: str, city: str, citylimit: bool = True, limit: int = 10) -> list[POIInfo]:
+        if limit < 1:
+            return []
+        data = await self._get(
+            "v5/place/text", keywords=keywords, region=_city(city),
+            city_limit=str(citylimit).lower(), page_size=min(limit, 25), show_fields="business",
+        )
+        result = []
+        for poi in _rows(data, "pois"):
+            location = _location(poi.get("location"))
+            if not location or not poi.get("name"):
+                continue
+            business = poi.get("business")
+            tel = poi.get("tel") or (business.get("tel") if isinstance(business, dict) else None)
+            result.append(POIInfo(
+                id=str(poi.get("id") or ""), name=str(poi["name"]), location=location,
+                type=str(poi.get("type") or ""), address=str(poi.get("address") or ""),
+                tel=tel if isinstance(tel, str) else None,
+            ))
+        return result[:limit]
 
-        except Exception as e:
-            print(f"❌ 获取POI详情失败: {str(e)}")
+    async def aget_weather(self, city: str) -> list[WeatherInfo]:
+        city = _city(city)
+        data = await self._get("v3/weather/weatherInfo", city=city, extensions="all")
+        forecasts = _rows(data, "forecasts")
+        if not forecasts:
+            return []
+        result = []
+        for cast in _rows(forecasts[0], "casts"):
+            if not cast.get("date"):
+                continue
+            try:
+                result.append(WeatherInfo(
+                    date=cast["date"], city=city,
+                    day_weather=cast.get("dayweather") or "", night_weather=cast.get("nightweather") or "",
+                    day_temp=cast.get("daytemp"), night_temp=cast.get("nighttemp"),
+                    wind_direction=cast.get("daywind") or "", wind_power=cast.get("daypower") or "",
+                ))
+            except ValueError:
+                continue
+        return result
+
+    async def ageocode(self, address: str, city: str | None = None) -> Location | None:
+        params = {"address": address}
+        if city:
+            params["city"] = _city(city)
+        places = _rows(await self._get("v3/geocode/geo", **params), "geocodes")
+        return _location(places[0].get("location")) if places else None
+
+    async def aplan_route(
+        self, origin_address: str, destination_address: str, origin_city: str | None = None,
+        destination_city: str | None = None, route_type: str = "walking",
+    ) -> dict[str, Any]:
+        modes = {"walking": "步行", "driving": "驾车", "transit": "公交"}
+        if route_type not in modes:
             return {}
+        origin, destination = await asyncio.gather(
+            self.ageocode(origin_address, origin_city), self.ageocode(destination_address, destination_city)
+        )
+        if not origin or not destination:
+            return {}
+        params = {
+            "origin": f"{origin.longitude},{origin.latitude}",
+            "destination": f"{destination.longitude},{destination.latitude}",
+        }
+        transit = route_type == "transit"
+        if transit and (origin_city or destination_city):
+            params["city"] = _city(origin_city or destination_city)
+            params["cityd"] = _city(destination_city or origin_city)
+        endpoint = "transit/integrated" if transit else route_type
+        data = await self._get(f"v3/direction/{endpoint}", **params)
+        routes = _rows(data.get("route"), "transits" if transit else "paths")
+        if not routes:
+            return {}
+        try:
+            distance = float(routes[0]["distance"])
+            duration = int(routes[0]["duration"])
+            if not math.isfinite(distance) or distance < 0 or duration < 0:
+                return {}
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return {}
+        return {
+            "distance": distance, "duration": duration, "route_type": route_type,
+            "description": f"{modes[route_type]}约 {distance / 1000:.2f} 公里，预计 {math.ceil(duration / 60)} 分钟",
+        }
+
+    async def aget_poi_detail(self, poi_id: str) -> dict:
+        data = await self._get("v5/place/detail", id=poi_id, show_fields="business,photos")
+        pois = _rows(data, "pois")
+        return pois[0] if pois else {}
+
+    def search_poi(self, keywords: str, city: str, citylimit: bool = True, limit: int = 10) -> list[POIInfo]:
+        return _sync(self.asearch_poi(keywords, city, citylimit, limit))
+
+    def get_weather(self, city: str) -> list[WeatherInfo]:
+        return _sync(self.aget_weather(city))
+
+    def geocode(self, address: str, city: str | None = None) -> Location | None:
+        return _sync(self.ageocode(address, city))
+
+    def plan_route(self, origin_address: str, destination_address: str, origin_city: str | None = None,
+                   destination_city: str | None = None, route_type: str = "walking") -> dict[str, Any]:
+        return _sync(self.aplan_route(origin_address, destination_address, origin_city, destination_city, route_type))
+
+    def get_poi_detail(self, poi_id: str) -> dict:
+        return _sync(self.aget_poi_detail(poi_id))
 
 
-# 创建全局服务实例
 _amap_service = None
 
 
 def get_amap_service() -> AmapService:
-    """获取高德地图服务实例(单例模式)"""
     global _amap_service
-    
     if _amap_service is None:
         _amap_service = AmapService()
-    
     return _amap_service
 
 
 def reset_amap_service() -> None:
-    """重置高德地图服务与 MCP 工具实例（用于运行时配置更新后热生效）。"""
-    global _amap_service, _amap_mcp_tool
+    global _amap_service
     _amap_service = None
-    _amap_mcp_tool = None

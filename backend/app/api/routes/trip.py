@@ -94,7 +94,7 @@ async def _run_trip_planning(task_id: str, request: TripRequest):
             status="processing",
             stage="initializing",
             progress=10,
-            message="正在获取多智能体系统实例...",
+            message="正在初始化国内行程规划服务...",
         )
         agent = get_trip_planner_agent()
 
@@ -388,13 +388,9 @@ async def get_task_status(task_id: str):
 )
 async def health_check():
     """健康检查。"""
-    try:
-        agent = get_trip_planner_agent()
-        return {
-            "status": "healthy",
-            "service": "trip-planner",
-            "agent_name": agent.planner_agent.name,
-            "tools_count": len(agent.weather_agent.list_tools()) + len(agent.hotel_agent.list_tools()),
-        }
-    except Exception as e:
-        raise HTTPException(status_code=503, detail=f"服务不可用: {str(e)}")
+    return {
+        "status": "healthy",
+        "service": "trip-planner",
+        "engine": "domestic-planner-pipeline",
+        "provider": "amap",
+    }

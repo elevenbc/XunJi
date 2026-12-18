@@ -1,127 +1,160 @@
-"""LLM服务模块"""
+"""同步文本接口与带用量统计的异步 LLM 接口。"""
 
+import inspect
 import os
+from dataclasses import dataclass
+from time import perf_counter
 
 import httpx
-from openai import OpenAI
+from anthropic import Anthropic, AsyncAnthropic, DefaultAsyncHttpxClient
+from loguru import logger
+from openai import AsyncOpenAI, BadRequestError, OpenAI
+
 from ..config import get_settings
 
-try:
-    from anthropic import Anthropic
-except ImportError:  # pragma: no cover
-    Anthropic = None
+# Anthropic 1.x 对客户端类型做严格检查，旧版 SDK 仍使用 httpx。
+if issubclass(DefaultAsyncHttpxClient, httpx.AsyncClient):
+    anthropic_http = httpx
+else:
+    import httpx2 as anthropic_http
 
-# 全局LLM实例
 _llm_instance = None
 
 
-def _clear_system_proxy_env() -> None:
-    """清理系统级代理环境变量，避免 LLM / 其他非 Google 服务误继承代理配置。"""
-    for key in (
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-    ):
-        os.environ.pop(key, None)
+@dataclass
+class LLMResponse:
+    content: str
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    latency_ms: int = 0
+    model: str = ""
 
 
-class AnthropicLLM:
-    """Anthropic Messages API 适配器。"""
-
+class _LLM:
     def __init__(self, model: str, api_key: str, base_url: str, timeout: int):
-        if Anthropic is None:
-            raise RuntimeError("anthropic 包未安装，请在 backend/requirements.txt 中加入 anthropic")
-
-        self.provider = "anthropic"
         self.model = model
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
-        self._client = Anthropic(
-            api_key=self.api_key,
-            base_url=self.base_url,
-            timeout=self.timeout,
-            default_headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-            },
+        options = dict(api_key=api_key, base_url=self.base_url, timeout=timeout)
+        if self.provider == "anthropic":
+            sync_cls, async_cls, transport = Anthropic, AsyncAnthropic, anthropic_http
+        else:
+            sync_cls, async_cls, transport = OpenAI, AsyncOpenAI, httpx
+        self._client = sync_cls(**options, http_client=transport.Client(timeout=timeout, trust_env=False))
+        # 规划器控制超时重试次数，避免与 SDK 的自动重试叠加。
+        self._async_client = async_cls(
+            **options, max_retries=0, http_client=transport.AsyncClient(timeout=timeout, trust_env=False)
         )
 
-    def invoke(self, messages, **kwargs):
-        """兼容 HelloAgentsLLM 的核心接口，返回纯文本内容。"""
-        system_prompt = ""
-        anthropic_messages = []
+    def __call__(self, messages, **kwargs) -> str:
+        return self.invoke(messages, **kwargs)
+
+    async def ainvoke_text(self, messages, **kwargs) -> str:
+        return (await self.ainvoke(messages, **kwargs)).content
+
+
+class AnthropicLLM(_LLM):
+    provider = "anthropic"
+
+    def _params(self, create, messages, **kwargs):
+        system, turns = [], []
         for message in messages:
             role = message.get("role")
             content = message.get("content", "")
             if isinstance(content, list):
                 content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
             if role == "system":
-                system_prompt = str(content)
-                continue
-            if role in ("user", "assistant"):
-                anthropic_messages.append({"role": role, "content": str(content)})
+                system.append(str(content))
+            elif role in ("user", "assistant"):
+                turns.append({"role": role, "content": str(content)})
 
-        request_kwargs = {
-            "model": kwargs.get("model", self.model),
-            "messages": anthropic_messages,
-            "max_tokens": kwargs.get("max_tokens") or 1024,
-            "temperature": kwargs.get("temperature", 0.7),
-        }
-        if kwargs.get("top_p") is not None:
-            request_kwargs["top_p"] = kwargs.get("top_p")
-        if kwargs.get("stop") is not None:
-            request_kwargs["stop_sequences"] = kwargs.get("stop")
-        if system_prompt:
-            request_kwargs["system"] = system_prompt
+        kwargs.pop("response_format", None)
+        stop = kwargs.pop("stop", None)
+        if stop:
+            kwargs["stop_sequences"] = [stop] if isinstance(stop, str) else stop
+        if system:
+            kwargs["system"] = "\n".join(system)
+        kwargs.setdefault("model", self.model)
+        kwargs.setdefault("temperature", 0.7)
+        kwargs["max_tokens"] = kwargs.get("max_tokens") or 1024
+        # 新版 Messages API 已移除采样参数，旧版仍按调用方设置传递。
+        supported = inspect.signature(create).parameters
+        for key in ("temperature", "top_p", "top_k"):
+            if key not in supported:
+                kwargs.pop(key, None)
+        return dict(messages=turns, **{k: v for k, v in kwargs.items() if v is not None})
 
-        response = self._client.messages.create(**request_kwargs)
-        return "".join(block.text for block in getattr(response, "content", []) if hasattr(block, "text"))
+    @staticmethod
+    def _text(response) -> str:
+        return "".join(block.text for block in response.content if hasattr(block, "text"))
 
-    def __call__(self, messages, **kwargs):
-        return self.invoke(messages, **kwargs)
+    def invoke(self, messages, **kwargs) -> str:
+        create = self._client.messages.create
+        return self._text(create(**self._params(create, messages, **kwargs)))
 
-
-class DirectOpenAILLM:
-    """轻量 LLM 适配器，避免 HelloAgentsLLM 构造阶段自动继承系统代理。"""
-
-    def __init__(self, model: str, api_key: str, base_url: str, timeout: int):
-        self.provider = "openai-compatible"
-        self.model = model
-        self.api_key = api_key
-        self.base_url = base_url.rstrip("/")
-        self.timeout = timeout
-        self._client = OpenAI(
-            api_key=self.api_key,
-            base_url=self.base_url,
-            timeout=self.timeout,
-            http_client=httpx.Client(
-                timeout=self.timeout,
-                trust_env=False,
-            ),
-            default_headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-            }
+    async def ainvoke(self, messages, *, temperature=0.7, max_tokens=None, timeout=None,
+                      response_format=None, **kwargs) -> LLMResponse:
+        create = self._async_client.messages.create
+        params = self._params(create, messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout, **kwargs)
+        started = perf_counter()
+        response = await create(**params)
+        usage = getattr(response, "usage", None)
+        prompt = getattr(usage, "input_tokens", 0) or 0
+        completion = getattr(usage, "output_tokens", 0) or 0
+        return LLMResponse(
+            content=self._text(response), prompt_tokens=prompt, completion_tokens=completion,
+            total_tokens=prompt + completion, latency_ms=round((perf_counter() - started) * 1000),
+            model=getattr(response, "model", None) or params["model"],
         )
 
-    def invoke(self, messages, **kwargs):
-        """兼容 HelloAgentsLLM 的核心接口，返回纯文本内容。"""
-        response = self._client.chat.completions.create(
-            model=kwargs.get("model", self.model),
-            messages=messages,
-            temperature=kwargs.get("temperature", 0.7),
-            max_tokens=kwargs.get("max_tokens"),
-            top_p=kwargs.get("top_p"),
-            stop=kwargs.get("stop"),
-        )
-        choice = response.choices[0]
-        content = getattr(choice.message, "content", None) or ""
-        return content
 
-    def __call__(self, messages, **kwargs):
-        return self.invoke(messages, **kwargs)
+class DirectOpenAILLM(_LLM):
+    provider = "openai-compatible"
+
+    def invoke(self, messages, **kwargs) -> str:
+        kwargs.setdefault("model", self.model)
+        kwargs.setdefault("temperature", 0.7)
+        response = self._client.chat.completions.create(messages=messages, **kwargs)
+        return response.choices[0].message.content or ""
+
+    async def ainvoke(self, messages, *, temperature=0.7, max_tokens=None, timeout=None,
+                      response_format=None, **kwargs) -> LLMResponse:
+        params = dict(model=self.model, messages=messages, temperature=temperature)
+        params.update(kwargs)
+        if max_tokens is not None:
+            params["max_tokens"] = max_tokens
+        if timeout is not None:
+            params["timeout"] = timeout
+        if response_format is not None:
+            params["response_format"] = response_format
+
+        create = self._async_client.chat.completions.create
+        started = perf_counter()
+        try:
+            response = await create(**params)
+        except Exception as exc:
+            message = str(exc).lower()
+            unsupported = "response_format" in message and any(
+                word in message for word in ("unsupported", "not supported", "unknown", "unexpected", "invalid")
+            )
+            if response_format is None or not (isinstance(exc, BadRequestError) or unsupported):
+                raise
+            logger.warning("Provider rejected response_format, retrying without it")
+            params.pop("response_format")
+            response = await create(**params)
+
+        usage = getattr(response, "usage", None)
+        prompt = getattr(usage, "prompt_tokens", 0) or 0
+        completion = getattr(usage, "completion_tokens", 0) or 0
+        return LLMResponse(
+            content=response.choices[0].message.content or "",
+            prompt_tokens=prompt, completion_tokens=completion,
+            total_tokens=getattr(usage, "total_tokens", None) or prompt + completion,
+            latency_ms=round((perf_counter() - started) * 1000),
+            model=getattr(response, "model", None) or params["model"],
+        )
 
 
 def get_llm():
@@ -134,7 +167,6 @@ def get_llm():
 
     if _llm_instance is None:
         settings = get_settings()
-        _clear_system_proxy_env()
 
         provider = (settings.llm_provider or os.getenv("LLM_PROVIDER") or "openai").lower()
 
@@ -194,9 +226,7 @@ def get_llm():
                 timeout=timeout,
             )
 
-        print("LLM service initialized successfully")
-        print(f"   Provider: {_llm_instance.provider}")
-        print(f"   Model: {_llm_instance.model}")
+        logger.info("LLM initialized provider={} model={}", _llm_instance.provider, _llm_instance.model)
 
     return _llm_instance
 
@@ -205,4 +235,3 @@ def reset_llm():
     """重置LLM实例(用于测试或重新配置)"""
     global _llm_instance
     _llm_instance = None
-

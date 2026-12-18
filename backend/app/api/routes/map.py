@@ -1,9 +1,8 @@
 """地图服务API路由"""
 
 from fastapi import APIRouter, HTTPException, Query
-from typing import Optional
+from loguru import logger
 from ...models.schemas import (
-    POISearchRequest,
     POISearchResponse,
     RouteRequest,
     RouteInfo,
@@ -22,8 +21,8 @@ router = APIRouter(prefix="/map", tags=["地图服务"])
     description="根据关键词搜索POI(兴趣点)"
 )
 async def search_poi(
-    keywords: str = Query(..., description="搜索关键词", example="故宫"),
-    city: str = Query(..., description="城市", example="北京"),
+    keywords: str = Query(..., description="搜索关键词", examples=["故宫"]),
+    city: str = Query(..., description="城市", examples=["北京"]),
     citylimit: bool = Query(True, description="是否限制在城市范围内")
 ):
     """
@@ -42,7 +41,7 @@ async def search_poi(
         service = get_amap_service()
         
         # 搜索POI
-        pois = service.search_poi(keywords, city, citylimit)
+        pois = await service.asearch_poi(keywords, city, citylimit)
         
         return POISearchResponse(
             success=bool(pois),
@@ -50,12 +49,9 @@ async def search_poi(
             data=pois
         )
         
-    except Exception as e:
-        print(f"❌ POI搜索失败: {str(e)}")
-        raise HTTPException(
-            status_code=500,
-            detail=f"POI搜索失败: {str(e)}"
-        )
+    except Exception as exc:
+        logger.error("POI搜索失败 error={}", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="POI搜索失败") from None
 
 
 @router.get(
@@ -65,7 +61,7 @@ async def search_poi(
     description="查询指定城市的天气信息"
 )
 async def get_weather(
-    city: str = Query(..., description="城市名称", example="北京")
+    city: str = Query(..., description="城市名称", examples=["北京"])
 ):
     """
     查询天气
@@ -81,7 +77,7 @@ async def get_weather(
         service = get_amap_service()
         
         # 查询天气
-        weather_info = service.get_weather(city)
+        weather_info = await service.aget_weather(city)
         
         return WeatherResponse(
             success=bool(weather_info),
@@ -89,12 +85,9 @@ async def get_weather(
             data=weather_info
         )
         
-    except Exception as e:
-        print(f"❌ 天气查询失败: {str(e)}")
-        raise HTTPException(
-            status_code=500,
-            detail=f"天气查询失败: {str(e)}"
-        )
+    except Exception as exc:
+        logger.error("天气查询失败 error={}", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="天气查询失败") from None
 
 
 @router.post(
@@ -118,7 +111,7 @@ async def plan_route(request: RouteRequest):
         service = get_amap_service()
         
         # 规划路线
-        route_info = service.plan_route(
+        route_info = await service.aplan_route(
             origin_address=request.origin_address,
             destination_address=request.destination_address,
             origin_city=request.origin_city,
@@ -144,12 +137,9 @@ async def plan_route(request: RouteRequest):
             )
         )
         
-    except Exception as e:
-        print(f"❌ 路线规划失败: {str(e)}")
-        raise HTTPException(
-            status_code=500,
-            detail=f"路线规划失败: {str(e)}"
-        )
+    except Exception as exc:
+        logger.error("路线规划失败 error={}", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="路线规划失败") from None
 
 
 @router.get(
@@ -159,17 +149,9 @@ async def plan_route(request: RouteRequest):
 )
 async def health_check():
     """健康检查"""
-    try:
-        # 检查服务是否可用
-        service = get_amap_service()
-        
-        return {
-            "status": "healthy",
-            "service": "map-service",
-            "mcp_tools_count": len(service.mcp_tool._available_tools)
-        }
-    except Exception as e:
-        raise HTTPException(
-            status_code=503,
-            detail=f"服务不可用: {str(e)}"
-        )
+    return {
+        "status": "healthy",
+        "service": "map-service",
+        "provider": "amap-rest",
+        "configured": bool(get_amap_service().api_key),
+    }
