@@ -211,6 +211,8 @@ class Budget(BaseModel):
 
 class TripPlan(BaseModel):
     """旅行计划"""
+    focus_notes: str = Field(default="", description="用户核心备注原文")
+    collection_notices: List[str] = Field(default_factory=list, description="采集降级提示")
     city: str = Field(..., description="主城市(兼容)/首个城市")
     cities: List[str] = Field(default=[], description="所有途经城市列表")
     start_date: str = Field(..., description="开始日期")

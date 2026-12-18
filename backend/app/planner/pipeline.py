@@ -2,9 +2,11 @@
 
 import asyncio
 import inspect
+import json
 import os
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from time import perf_counter
 
 import httpx
@@ -18,9 +20,11 @@ from ..services.amap_service import get_amap_service
 from ..services.geo import is_domestic
 from ..services.knowledge_ingestion import poi_evidence
 from ..services.llm_service import LLMResponse, get_llm
+from ..services.xhs_service import CityEvidence
 from ..storage.database import get_default_db_path
-from ..storage.knowledge_repository import KnowledgeRepository
-from .prompts import PLANNER_SYSTEM_PROMPT, build_planner_user_prompt, format_hotel_context, format_weather_context
+from ..storage.knowledge_repository import KnowledgeRepository, merge_sources
+from .prompts import (PLANNER_SYSTEM_PROMPT, build_planner_user_prompt, extract_focus_terms,
+                      format_hotel_context, format_weather_context)
 from .response_parser import parse_trip_plan, repair_json_with_llm
 from .route_optimizer import optimize_plan_routes
 
@@ -102,6 +106,26 @@ def _attach_evidence(plan: TripPlan, request: TripRequest, evidence: dict) -> No
             attraction.ticket_price_source = "estimated"
 
 
+def _focus_candidates(terms: list[str], results: list, evidence: dict) -> str:
+    lines = []
+    seen = set()
+    now = datetime.now(timezone.utc).isoformat()
+    for term, hits in zip(terms, results):
+        for hit in hits or []:
+            if hit.name in seen or not is_domestic(hit.location.longitude, hit.location.latitude):
+                continue
+            seen.add(hit.name)
+            location = hit.location.model_dump()
+            source = {"kind": "amap", "title": f"高德地图 · {hit.name}", "fetched_at": now,
+                      "url": f"https://www.amap.com/detail/{hit.id}" if hit.id else ""}
+            item = evidence.setdefault(hit.name, {"name_zh": hit.name})
+            item["sources"] = merge_sources(item.get("sources", []), [source])
+            item["location"] = location
+            lines.append(json.dumps({"重点": term, "name": hit.name, "address": hit.address,
+                                     "category": hit.type, "location": location}, ensure_ascii=False))
+    return "\n".join(lines)
+
+
 class DomesticTripPlanner:
     def __init__(self, llm=None, amap_service=None, knowledge_repository: KnowledgeRepository | None = None):
         self.llm = llm if llm is not None else get_llm()
@@ -114,9 +138,9 @@ class DomesticTripPlanner:
         if repository is None:
             # A real collection initializes SQLite. Read-only recall should never
             # create the application DB when the collector was replaced or skipped.
-            if not os.getenv("APP_DB_PATH") and not get_default_db_path().is_file():
+            if not get_default_db_path().is_file():
                 return GraphRAGContext(city)
-            repository = KnowledgeRepository()
+            repository = KnowledgeRepository(read_only=True)
         return retrieve_city_subgraph(
             city, preferences=request.preferences, weather_forecasts=forecasts,
             free_text=request.free_text_input or "", repository=repository,
@@ -144,11 +168,19 @@ class DomesticTripPlanner:
             return None
 
         options = {"repository": self.knowledge_repository} if self.knowledge_repository is not None else {}
-        attractions, forecasts, hotels = await _gather_collectors(
+        terms = extract_focus_terms(request.free_text_input or "")[:2]
+        attractions, forecasts, hotels, *focused = await _gather_collectors(
             collect("attractions", asyncio.to_thread(search_xhs_attractions, city, keywords, language, evidence, **options)),
             collect("weather", self.amap_service.aget_weather(city)),
             collect("hotels", self.amap_service.asearch_poi(hotel_query, city, limit=5)),
+            *(collect("focus", self.amap_service.asearch_poi(term, city, limit=4)) for term in terms),
         )
+        # Merge only after the standard collector has finished replacing its evidence.
+        candidates = _focus_candidates(terms, focused, evidence)
+        if candidates:
+            attractions = f"【备注重点候选 · 高德核验】\n{candidates}\n{attractions or ''}"
+        if isinstance(evidence, CityEvidence) and evidence.notice:
+            metrics.fallbacks.append(f"xhs:{city}")
         return (
             attractions or f"{city}暂无景点采集结果，请仅推荐有把握的真实景点。",
             forecasts or [],
@@ -184,7 +216,7 @@ class DomesticTripPlanner:
                 raise ValueError("请至少选择一个目的地城市。")
             timeout = float(os.getenv("TRIP_PLANNER_TIMEOUT", "180"))
             # 同一城市重复停留时复用采集结果，行程中的停留顺序仍以请求为准。
-            evidence = {stay.city: {} for stay in request.cities}
+            evidence = {stay.city: CityEvidence() for stay in request.cities}
             await _progress(progress_callback, "attraction_search", "正在并行查询景点、天气和酒店...", 15)
             with metrics.stage("collect"):
                 results = await _gather_collectors(*(
@@ -231,6 +263,8 @@ class DomesticTripPlanner:
                     )
                     plan = parse_trip_plan(fixed, request)
                 _attach_evidence(plan, request, evidence)
+                plan.focus_notes = (request.free_text_input or "").strip()
+                plan.collection_notices = [items.notice for items in evidence.values() if items.notice]
             with metrics.stage("route_optimize"):
                 plan, route_stats = optimize_plan_routes(plan)
                 metrics.route_distance_before_km = route_stats["before_km"]

@@ -222,6 +222,28 @@ class IngestionTests(OfflineServices):
         self.assertEqual(self.repo.list_cities_summary(), [])
 
 
+class NativeClientTests(unittest.TestCase):
+    def test_auth_codes_and_messages_on_search_and_detail(self):
+        client = xhs.XhsNativeClient("a1=offline-secret")
+        self.addCleanup(client._session.close)
+        self.enterContext(patch.object(xhs, "generate_request_params", return_value=({}, {}, "{}")))
+        response = self.enterContext(patch.object(client._session, "post")).return_value
+        response.status_code = 200
+        for code, msg in [(-100, "登录已过期"), ("-100", ""), (300011, ""), ("300012", ""),
+                          ("401", ""), (500, "COOKIE 认证失败")]:
+            response.json.return_value = {"success": False, "code": code, "msg": msg}
+            for operation in (client.search_notes, client.get_note_detail):
+                with self.subTest(code=code, method=operation.__name__), self.assertRaises(
+                        xhs.XHSCookieExpiredError) as raised:
+                    operation("abc")
+                self.assertIn(f"code={code}", str(raised.exception))
+                self.assertIn("设置", str(raised.exception))
+        response.json.return_value = {"success": False, "code": 503, "msg": "服务繁忙 offline-secret"}
+        with self.assertRaisesRegex(xhs.XHSFetchError, "503.*服务繁忙") as failure:
+            client.search_notes("abc")
+        self.assertNotIn("offline-secret", str(failure.exception))
+
+
 class SearchTests(OfflineServices):
     def search(self):
         self.evidence = {"stale": {}}
@@ -317,6 +339,37 @@ class SearchTests(OfflineServices):
         self.amap.search_poi.assert_not_called()
         self.ssr.assert_not_called()
 
+    def test_fallback_notices_and_preview_ssr_limit(self):
+        evidence = xhs.CityEvidence()
+        self.client.search_notes.side_effect = xhs.XHSFetchError("code=502")
+        xhs.search_xhs_attractions("北京", "历史", evidence=evidence, repository=self.repo)
+        self.assertIn("高德", evidence.notice)
+        self.seed_local()
+        self.client.search_notes.side_effect = xhs.XHSCookieExpiredError("code=-100")
+        xhs.search_xhs_attractions("北京", "历史", evidence=evidence, repository=self.repo)
+        self.assertIn("本地知识库", evidence.notice)
+        self.client.search_notes.side_effect = None
+        self.client.search_notes.return_value = {"data": {"items": [
+            {"model_type": "ad"}, *[{"id": str(i), "model_type": "note"} for i in range(13)]]}}
+        self.client.get_note_detail.side_effect = TimeoutError()
+        self.ssr.return_value = {"title": "游记", "desc": "故宫" * 100}
+        items = xhs.preview_xhs_notes("北京", limit=22)
+        self.assertEqual((len(items), self.ssr.call_count, len(items[0]["excerpt"])), (12, 12, 180))
+        self.assertEqual(len(xhs.preview_xhs_notes("北京", limit=0)), 1)
+
+    def test_photo_expiry_reports_code_and_cookie_update_allows_retry(self):
+        self.client.search_notes.side_effect = xhs.XHSCookieExpiredError("code=-100: 登录已过期")
+        self.addCleanup(xhs.clear_xhs_photo_cache)
+        with patch.object(xhs.logger, "warning") as warning:
+            self.assertEqual(xhs.get_xhs_photo_sync("offline"), "")
+            self.assertIn("code=-100", str(warning.call_args))
+        self.ssr.assert_not_called()
+        self.seed_client()
+        self.client.search_notes.side_effect = None
+        self.ssr.return_value = {"imageList": [{"urlDefault": "https://example.invalid/photo"}]}
+        xhs.clear_xhs_photo_cache()
+        self.assertEqual(xhs.get_xhs_photo_sync("offline"), "https://example.invalid/photo")
+
     def test_failed_extraction_does_not_cache_error(self):
         self.seed_client()
         self.llm.invoke.return_value = "无效输出"
@@ -330,6 +383,63 @@ class KnowledgeApiTests(OfflineServices):
         super().setUp()
         self.enterContext(patch.object(trip, "task_manager"))
         self.http = self.enterContext(TestClient(main.app))
+
+    def test_cookie_check_always_returns_200(self):
+        url = "/api/settings/test-xhs"
+        result = self.http.post(url)
+        self.assertEqual(result.status_code, 200)
+        self.assertTrue(result.json()["valid"])
+        self.client.search_notes.assert_called_once_with(keyword="旅游攻略", page_size=1)
+        for error, reason in [(xhs.XHSCookieExpiredError("登录已过期"), "expired"),
+                              (TimeoutError("private"), "error")]:
+            self.client.search_notes.side_effect = error
+            result = self.http.post(url)
+            self.assertEqual(result.status_code, 200)
+            self.assertFalse(result.json()["valid"])
+            self.assertEqual(result.json()["reason"], reason)
+            self.assertNotIn("private", result.text)
+        self.settings.xhs_cookie = " "
+        self.assertEqual(self.http.post(url).json()["reason"], "unconfigured")
+
+    def test_preview_then_only_ingest_selected_notes(self):
+        self.client.search_notes.return_value = {"data": {"items": [
+            {"model_type": "note", "id": key, "note_card": {"display_title": key, "user": {"nickname": "旅行者"},
+             "interact_info": {"liked_count": "88"}}} for key in ("abc", "ignored")]}}
+        self.client.get_note_detail.return_value = {"data": {"items": [{"note_card": {"desc": GUIDE["content"]}}]}}
+        query = {"city": " 北京市 ", "keywords": "历史"}
+        url = "/api/knowledge/xhs/search"
+        result = self.http.post(url, json=query)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.client.search_notes.assert_called_once_with(keyword="北京 历史 旅游 攻略")
+        self.assertEqual(result.json()["city"], "北京")
+        selected, ignored = result.json()["items"]
+        self.assertEqual((selected["author"], selected["likes"], selected["already_imported"]), ("旅行者", "88", False))
+        self.assertEqual(self.repo.list_notes("北京"), [])
+        self.assertEqual(self.repo.list_pois("北京"), [])
+        self.llm.invoke.assert_not_called()
+        self.geo.assert_not_called()
+        self.repo.set_search_cache("北京", "景点", "stale", {})
+        ingest = "/api/knowledge/xhs/ingest"
+        self.assertEqual(self.http.post(ingest, json={**query, "notes": []}).status_code, 422)
+        result = self.http.post(ingest, json={**query, "notes": [selected]}).json()
+        self.assertEqual((result["notes_saved"], result["pois_saved"], result["edges_saved"]), (1, 2, 1))
+        self.assertEqual([n["note_id"] for n in self.repo.list_notes("北京")], ["abc"])
+        self.assertFalse(self.repo.has_note(ignored["note_id"]))
+        self.assertNotIn("ignored", self.llm.invoke.call_args.args[0][1]["content"])
+        self.assertEqual(self.repo.list_edges("北京")[0]["evidence_note_id"], "abc")
+        self.assertEqual(self.repo.list_pois("北京")[0]["sources"][0]["url"], selected["url"])
+        self.assertIsNone(self.repo.get_search_cache("北京", "景点"))
+        items = self.http.post(url, json=query).json()["items"]
+        self.assertEqual([item["already_imported"] for item in items], [True, False])
+
+    def test_search_auth_and_upstream_failures(self):
+        for exc, status, message in [(xhs.XHSCookieExpiredError("登录已过期"), 401, "设置"),
+                                     (xhs.XHSFetchError("服务繁忙"), 502, "服务繁忙")]:
+            self.client.search_notes.side_effect = exc
+            result = self.http.post("/api/knowledge/xhs/search", json={"city": "西安"})
+            self.assertEqual(result.status_code, status)
+            self.assertIn(message, result.json()["detail"])
+        self.assertEqual(self.repo.list_cities_summary(), [])
 
     def test_import_list_detail_filter_delete(self):
         response = self.http.post("/api/knowledge/import", json=GUIDE)

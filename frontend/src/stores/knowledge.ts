@@ -4,6 +4,7 @@ import * as api from '@/services/api'
 import { errorMessage } from '@/services/errors'
 import type {
   CityKnowledgeGraphData, GuideImportRequest, KnowledgeCityDetail, KnowledgeCitySummary, KnowledgeFilters,
+  GuideImportResponse, XhsIngestRequest,
 } from '@/types'
 
 export const useKnowledgeStore = defineStore('knowledge', () => {
@@ -14,6 +15,7 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
   const loadingCities = ref(false)
   const loadingDetail = ref(false)
   const importing = ref(false)
+  const searching = ref(false)
   const error = ref('')
   let cityRequest = 0
   let detailRequest = 0
@@ -58,11 +60,18 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
     await selectCity(city?.city ?? '')
   }
 
-  async function importGuide(payload: GuideImportRequest) {
+  async function searchXhs(city: string, keywords: string) {
+    searching.value = true
+    try {
+      return await api.searchXhsKnowledgeNotes({ city, keywords: keywords || '景点' })
+    } finally { searching.value = false }
+  }
+
+  async function importAndRefresh(save: () => Promise<GuideImportResponse>) {
     importing.value = true
     error.value = ''
     try {
-      const result = await api.importKnowledgeGuide(payload)
+      const result = await save()
       if (!result.success) throw new Error('攻略导入失败')
       await Promise.all([fetchCities(), selectCity(result.city)])
       return result
@@ -70,6 +79,14 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
       error.value = errorMessage(e, '攻略导入失败，请检查后端连接')
       throw e
     } finally { importing.value = false }
+  }
+
+  function importGuide(payload: GuideImportRequest) {
+    return importAndRefresh(() => api.importKnowledgeGuide(payload))
+  }
+
+  function ingestSelected(payload: XhsIngestRequest) {
+    return importAndRefresh(() => api.ingestSelectedXhsNotes(payload))
   }
 
   async function removePoi(poiKey: string) {
@@ -83,6 +100,6 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
 
   return {
     cities, selectedCity, cityDetail, cityGraph, loadingCities, loadingDetail, importing, error,
-    fetchCities, selectCity, refreshCity, importGuide, removePoi,
+    fetchCities, selectCity, refreshCity, importGuide, removePoi, searching, searchXhs, ingestSelected,
   }
 })

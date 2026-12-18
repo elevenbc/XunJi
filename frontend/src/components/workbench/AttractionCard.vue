@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ArrowUp, ArrowDown, Clock3, GripVertical, Lock, LockOpen, Trash2 } from 'lucide-vue-next'
 import type { Attraction, TripWarning } from '@/types'
-import { fetchAttractionPhoto } from '@/services/api'
+import { fetchAttractionPhoto, RUNTIME_SETTINGS_UPDATED_EVENT } from '@/services/api'
 import { visitTime } from '@/utils/tripDetails'
 import SourceList from './SourceList.vue'
 import type { DayEdit } from './dayEdits'
@@ -14,6 +14,7 @@ const props = defineProps<{
   dayIndex: number
   city?: string
   active: boolean
+  isFocus?: boolean
   busy: boolean
   warnings?: TripWarning[]
 }>()
@@ -24,9 +25,12 @@ const card = ref<HTMLElement>()
 const inView = ref(false)
 const photoUrl = ref('')
 const loaded = ref(false)
+const photoRevision = ref(0)
+function reloadPhoto() { photoRevision.value++ }
 let observer: IntersectionObserver | undefined
 
 onMounted(() => {
+  globalThis.window?.addEventListener(RUNTIME_SETTINGS_UPDATED_EVENT, reloadPhoto)
   if (!card.value) return
   if (typeof IntersectionObserver === 'undefined') {
     inView.value = typeof window !== 'undefined'
@@ -39,8 +43,11 @@ onMounted(() => {
   }, { rootMargin: '160px' })
   observer.observe(card.value)
 })
-onUnmounted(() => observer?.disconnect())
-watch([inView, () => props.stop.name, () => props.stop.image_url, () => props.city],
+onUnmounted(() => {
+  observer?.disconnect()
+  globalThis.window?.removeEventListener(RUNTIME_SETTINGS_UPDATED_EVENT, reloadPhoto)
+})
+watch([inView, () => props.stop.name, () => props.stop.image_url, () => props.city, photoRevision],
   async ([visible, name, image, city], _, cleanup) => {
     if (image || !visible) {
       photoUrl.value = image || ''
@@ -81,7 +88,8 @@ function drop(event: DragEvent) {
 <template>
   <article ref="card" :data-stop="index" :aria-current="active ? 'step' : undefined"
     class="relative cursor-pointer scroll-mt-20 rounded-2xl border bg-(--surface) p-4 shadow-xs sm:p-5"
-    :class="active || over ? 'border-teal-600 ring-2 ring-teal-500/20' : 'hover:border-teal-500/60'"
+    :class="[active || over ? 'border-teal-600 ring-2 ring-teal-500/20' : 'hover:border-teal-500/60',
+      { 'border-l-4 border-l-amber-500': isFocus }]"
     @click="emit('select')" @dragover.prevent="over = !busy" @dragleave="over = false" @drop.prevent="drop">
     <div class="flex items-center gap-2">
       <span class="grid size-7 shrink-0 place-items-center rounded-full bg-teal-600 text-sm font-bold text-white">{{ index + 1 }}</span>
@@ -94,6 +102,7 @@ function drop(event: DragEvent) {
       <div class="min-w-0 flex-1">
         <div class="flex flex-wrap items-center gap-2">
           <h3 class="text-lg font-semibold"><button class="text-left">{{ stop.name }}</button></h3>
+          <span v-if="isFocus" class="rounded-md bg-amber-500/15 px-2 py-1 text-xs font-medium text-amber-900 dark:text-amber-200">★ 备注重点</span>
           <span v-if="stop.reservation_required" class="rounded-md bg-rose-50 px-2 py-1 text-xs danger dark:bg-rose-950/60"
             :title="stop.reservation_tips">需预约</span>
           <Lock v-if="stop.locked" :size="15" class="accent" />

@@ -3,7 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { Settings2, X, Trash2, Plus, Brain, MapPinned, Server, Cpu, BookOpen } from 'lucide-vue-next'
 import * as api from '@/services/api'
 import { errorMessage } from '@/services/errors'
-import type { RuntimeSettings } from '@/types'
+import type { RuntimeSettings, XhsCookieStatus } from '@/types'
 
 const emit = defineEmits<{ close: []; saved: [] }>()
 const dialog = ref<HTMLDialogElement>()
@@ -12,8 +12,22 @@ const address = ref(api.getRuntimeApiBaseUrl())
 const busy = ref(false)
 const error = ref('')
 const saved = ref(false)
+const savedCookie = ref('')
+const testing = ref(false)
+const cookieStatus = ref<XhsCookieStatus>()
+const cookieChanged = computed(() => settings.value?.xhs_cookie !== savedCookie.value)
 const target = computed(() => address.value.trim().replace(/\/+$/, ''))
 const needsLoad = computed(() => !settings.value || target.value !== settings.value.api_base_url)
+
+async function checkCookie() {
+  testing.value = true
+  cookieStatus.value = undefined
+  try {
+    cookieStatus.value = await api.testXhsCookie(target.value)
+  } catch (e) {
+    cookieStatus.value = { valid: false, message: errorMessage(e, '检测失败，请检查后端连接') }
+  } finally { testing.value = false }
+}
 
 async function configure() {
   busy.value = true
@@ -29,6 +43,8 @@ async function configure() {
       emit('saved')
       refreshMemory()
     }
+    savedCookie.value = settings.value.xhs_cookie
+    cookieStatus.value = undefined
   } catch (e) { error.value = errorMessage(e, '配置请求失败，请检查后端地址') }
   finally { busy.value = false }
 }
@@ -79,7 +95,7 @@ onMounted(() => {
         <button type="button" class="icon-btn" title="关闭" @click="$emit('close')"><X :size="19" /></button>
       </div>
       <div class="min-h-0 space-y-5 overflow-y-auto p-5 sm:p-6">
-        <fieldset :disabled="busy">
+        <fieldset :disabled="busy || testing">
           <legend class="heading mb-3 text-base"><Server />后端地址</legend>
           <label class="block">API Base URL<input v-model.trim="address" class="field mt-1" type="url" required /></label>
           <p v-if="needsLoad && !busy" class="muted mt-2 text-xs">请先读取该地址的配置，再保存并切换后端。</p>
@@ -96,10 +112,18 @@ onMounted(() => {
             <label>Web 服务 Key<input v-model.trim="settings.vite_amap_web_key" class="field mt-1" type="password" autocomplete="new-password" /></label>
             <label>JS API Key<input v-model.trim="settings.vite_amap_web_js_key" class="field mt-1" type="password" autocomplete="new-password" /></label>
           </fieldset>
-          <fieldset class="border-t pt-4" :disabled="busy">
+          <fieldset class="border-t pt-4" :disabled="busy || testing">
             <h3 class="heading mb-3 text-base"><BookOpen />小红书配置</h3>
-            <label>Cookie<input v-model.trim="settings.xhs_cookie" class="field mt-1" type="password" autocomplete="new-password" /></label>
-            <p class="muted mt-2 text-xs">可选：未配置时自动优先使用本地知识库与高德 POI</p>
+            <div class="flex items-end gap-2">
+              <label class="min-w-0 flex-1">Cookie<input v-model.trim="settings.xhs_cookie" class="field mt-1" type="password" autocomplete="new-password" /></label>
+              <button type="button" class="secondary shrink-0" :disabled="cookieChanged || testing" @click="checkCookie">
+                {{ testing ? '检测中…' : '检测 Cookie' }}
+              </button>
+            </div>
+            <p class="mt-2 text-[13px]" role="status" :class="cookieChanged || (cookieStatus && !cookieStatus.valid)
+              ? 'text-amber-800 dark:text-amber-300' : cookieStatus ? 'text-emerald-700 dark:text-emerald-300' : 'muted'">
+              {{ cookieChanged ? '请先保存设置，再检测新的 Cookie。' : cookieStatus?.message || '未配置时优先使用本地知识库与高德 POI。' }}
+            </p>
           </fieldset>
         </template>
         <fieldset v-if="target === api.getRuntimeApiBaseUrl() || saved" class="border-t pt-4" :disabled="memoryBusy || busy">
@@ -124,7 +148,7 @@ onMounted(() => {
       <div class="flex items-center justify-end gap-3 border-t px-5 py-4">
         <span role="status" class="mr-auto text-[13px]" :class="error ? 'danger' : 'accent'">{{ error || (saved ? '配置已保存并生效' : '') }}</span>
         <button type="button" class="secondary" @click="$emit('close')">关闭</button>
-        <button class="primary" :disabled="busy">{{ busy ? '处理中…' : needsLoad ? '读取配置' : '保存设置' }}</button>
+        <button class="primary" :disabled="busy || testing">{{ busy ? '处理中…' : needsLoad ? '读取配置' : '保存设置' }}</button>
       </div>
     </form>
   </dialog>

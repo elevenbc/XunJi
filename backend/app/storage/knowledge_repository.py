@@ -186,6 +186,10 @@ class KnowledgeRepository:
                            "PAIRED_WITH", 1.0, note_id, None)
             return saved
 
+    def invalidate_search_cache(self, city: str) -> None:
+        with self._connect() as db:
+            db.execute("DELETE FROM xhs_search_cache WHERE city=?", (normalize_city(city),))
+
     def list_cities_summary(self) -> list[dict]:
         with self._connect() as db:
             return [dict(row) for row in db.execute("""

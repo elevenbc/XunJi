@@ -18,6 +18,7 @@ from app.agents import trip_planner_agent as facade
 from app.api.routes import map as map_routes, trip
 from app.models.schemas import Location, POIInfo, TripPlan, TripRequest, WeatherInfo
 from app.planner.pipeline import DomesticTripPlanner
+from app.planner.prompts import extract_focus_terms
 from app.planner.response_parser import (
     fix_unescaped_quotes, parse_trip_plan, repair_truncated_json, sanitize_json_str,
 )
@@ -221,6 +222,33 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
         ))
         self.planner = DomesticTripPlanner(self.llm, self.maps)
 
+    async def test_focus_terms_prompt_and_verified_candidates(self):
+        notes = "喀纳斯是重点，想深度玩两天"
+        self.assertEqual(extract_focus_terms(notes), ["喀纳斯"])
+        self.assertEqual(extract_focus_terms("想去禾木、禾木和兵马俑，博物馆、早茶、迪士尼"),
+                         ["禾木", "兵马俑", "博物馆", "早茶"])
+        self.assertEqual(extract_focus_terms("不要去迪士尼，想吃早茶"), ["早茶"])
+        self.assertEqual(extract_focus_terms("早茶，想去颐和园，故宫是重点"), ["故宫", "早茶", "颐和园"])
+        req = request("阿勒泰")
+        req.free_text_input = f"  {notes}  "
+        hit = POIInfo(id="lake", name="喀纳斯湖", address="喀纳斯", type="风景名胜",
+                      location=Location(longitude=87.04, latitude=48.8))
+        outside = hit.model_copy(update={"name": "境外景点", "location": Location(longitude=1, latitude=1)})
+        self.maps.asearch_poi.side_effect = lambda term, city, limit: [hit, outside] if term == "喀纳斯" else []
+        self.llm.ainvoke.return_value = LLMResponse(response("阿勒泰").replace("公园", hit.name))
+        plan = await self.planner.plan_trip(req)
+        self.maps.asearch_poi.assert_any_await("喀纳斯", "阿勒泰", limit=4)
+        self.assertEqual(self.xhs.call_args.args[1], "文化")
+        prompt = self.llm.ainvoke.await_args.args[0][1]["content"]
+        self.assertTrue(prompt.startswith("【用户核心备注与最高优先级要求（必须重点突出落实）】"))
+        for expected in (notes, "识别出的重点关键词：喀纳斯", "overall_suggestions 的第一条", "喀纳斯湖", "87.04"):
+            self.assertIn(expected, prompt)
+        self.assertNotIn("境外景点", prompt)
+        self.assertEqual(plan.focus_notes, notes)
+        stop = plan.days[0].attractions[0]
+        self.assertEqual(stop.location, hit.location)
+        self.assertEqual(stop.sources[0].url, "https://www.amap.com/detail/lake")
+
     async def test_collectors_overlap_across_cities_and_evidence_is_city_scoped(self):
         # 所有采集器都开始后才允许返回，不依赖机器速度或执行顺序。
         loop = asyncio.get_running_loop()
@@ -357,6 +385,25 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(self.planner.plan_trip(request("北京", "天津")), 3)
         self.assertEqual(stopped, {"北京", "天津"})
         self.llm.ainvoke.assert_not_called()
+
+    async def test_auth_message_reaches_failed_task_and_fallback_reaches_saved_plan(self):
+        self.xhs.side_effect = XHSCookieExpiredError("小红书登录已过期 (code=-100)，请更新 Cookie。")
+        with patch.object(trip, "task_manager") as manager, patch.object(
+                trip, "get_trip_planner_agent", return_value=self.planner):
+            await trip._run_trip_planning("offline", request("北京"))
+        task = manager.update_task.call_args.kwargs
+        self.assertEqual(task["status"], "failed")
+        self.assertIn("【认证失败】", task["error"])
+        self.assertIn("code=-100", task["error"])
+
+        def fallback(city, keywords, language, evidence):
+            evidence.notice = "北京：已使用本地知识库。"
+            return "公园"
+
+        self.xhs.side_effect = fallback
+        plan = await self.planner.plan_trip(request("北京"))
+        self.assertEqual(plan.collection_notices, ["北京：已使用本地知识库。"])
+        self.assertIn("xhs:北京", self.planner.last_metrics.fallbacks)
 
     async def test_sync_fake_and_optional_memory(self):
         req = request("北京")

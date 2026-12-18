@@ -10,6 +10,7 @@ export class TestElement extends EventTarget {
   constructor(readonly tag: string, public text = '') { super() }
   showModal() { this.props.open = true }
   querySelector() { return null }
+  get options() { return this.children.filter(el => el.tag === 'option') }
   get content(): string { return this.text + this.children.map(c => c.content).join('') }
   find(tag: string, match: (el: TestElement) => boolean): TestElement {
     const result = this.descendants().find(el => el.tag === tag && match(el))
@@ -34,6 +35,13 @@ function remove(el: TestElement) {
   el.parent = null
 }
 
+function insert(el: TestElement, parent: TestElement, anchor?: TestElement | null) {
+  remove(el)
+  el.parent = parent
+  if (anchor) parent.children.splice(parent.children.indexOf(anchor), 0, el)
+  else parent.children.push(el)
+}
+
 export const renderer = createRenderer<TestElement, TestElement>({
   createElement: tag => new TestElement(tag),
   createText: text => new TestElement('text', text),
@@ -46,11 +54,11 @@ export const renderer = createRenderer<TestElement, TestElement>({
     const siblings = el.parent?.children ?? []
     return siblings[siblings.indexOf(el) + 1] ?? null
   },
-  insert(el, parent, anchor) {
-    remove(el)
-    el.parent = parent
-    if (anchor) parent.children.splice(parent.children.indexOf(anchor), 0, el)
-    else parent.children.push(el)
+  insert,
+  insertStaticContent(content, parent, anchor) {
+    const node = new TestElement('static', content)
+    insert(node, parent, anchor)
+    return [node, node]
   },
   remove,
 })

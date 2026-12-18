@@ -14,6 +14,7 @@ import { errorMessage } from '@/services/errors'
 import { cacheTrip, pendingForm, pendingTaskId, rememberTask } from '@/platform/tripSession'
 import type { TripFormData } from '@/types'
 
+defineEmits<{ 'open-settings': [] }>()
 const trip = useTripStore()
 const knowledge = useKnowledgeStore()
 const router = useRouter()
@@ -117,7 +118,8 @@ onUnmounted(() => {
           </li>
         </ol>
         <p class="rounded-lg bg-(--canvas) p-4" :class="{ danger: failure }">{{ failure || trip.activeTask?.message }}</p>
-        <div v-if="failure" class="flex gap-3">
+        <div v-if="failure" class="flex flex-wrap gap-3">
+          <button v-if="/cookie|认证失败|小红书/i.test(failure)" class="secondary" @click="$emit('open-settings')">打开设置更新 Cookie</button>
           <button v-if="lastRequest || pending" class="primary" @click="generate()">重试</button>
           <button class="secondary" @click="dismiss">取消并返回</button>
         </div>

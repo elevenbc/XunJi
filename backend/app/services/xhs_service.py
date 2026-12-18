@@ -36,6 +36,18 @@ class XHSFetchError(Exception):
     pass
 
 
+def _is_cookie_expired_response(code, msg) -> bool:
+    return code in (-100, "-100", 300011, "300011", 300012, "300012", 401, "401") or any(
+        word in str(msg).lower() for word in ("登录", "过期", "异常", "未登录", "cookie", "认证")
+    )
+
+
+class CityEvidence(dict):
+    """城市采集提示独立于按景点名索引的证据，不写入搜索缓存。"""
+
+    notice = ""
+
+
 # ============ Cookie 处理 ============
 
 def normalize_xhs_cookie(cookie: str) -> str:
@@ -90,6 +102,31 @@ class XhsNativeClient:
         self._session = requests.Session()
         self._session.trust_env = False
 
+    def _checked_response(self, response: requests.Response, action: str) -> dict:
+        try:
+            result = response.json()
+        except ValueError:
+            result = {}
+        if not isinstance(result, dict):
+            result = {}
+        status = getattr(response, "status_code", None)
+        code = result.get("code", status)
+        if result.get("success") and status != 401 and not _is_cookie_expired_response(code, ""):
+            return result
+        msg = str(result.get("msg") or result.get("message") or "响应无效")
+        expired = status == 401 or _is_cookie_expired_response(code, msg)
+        # Upstream errors can echo request headers. Never log credentials.
+        for pair in self.cookies_str.split(";"):
+            value = pair.partition("=")[2].strip() or pair.strip()
+            if value:
+                msg = msg.replace(value, "***")
+        logger.warning("小红书{}失败 code={} msg={}", action, code, msg)
+        if expired:
+            raise XHSCookieExpiredError(
+                f"小红书登录已过期或风控拦截 (code={code}): {msg}。请在右上角「设置」中更新小红书 Cookie。"
+            )
+        raise XHSFetchError(f"小红书{action}失败 (code={code}): {msg}")
+
     def search_notes(self, keyword: str, page: int = 1, sort_type: int = 0,
                      page_size: int = 20) -> dict:
         """
@@ -143,18 +180,7 @@ class XhsNativeClient:
             cookies=cookies,
             timeout=15,
         )
-        res_json = response.json()
-
-        if not res_json.get("success"):
-            code = res_json.get("code", "")
-            msg = res_json.get("msg", "")
-            if code == 300011 or "异常" in msg:
-                raise XHSCookieExpiredError(
-                    f"小红书 Cookie 已被风控拦截 (code={code}): {msg}。请更换 Cookie 后重试。"
-                )
-            raise Exception(f"小红书搜索失败 (code={code}): {msg}")
-
-        return res_json
+        return self._checked_response(response, "搜索")
 
     def get_note_detail(self, note_id: str, xsec_token: str = "",
                         xsec_source: str = "pc_search") -> dict:
@@ -188,17 +214,7 @@ class XhsNativeClient:
             cookies=cookies,
             timeout=15,
         )
-        res_json = response.json()
-
-        if not res_json.get("success"):
-            code = res_json.get("code", "")
-            msg = res_json.get("msg", "")
-            if code == 300011 or "异常" in msg:
-                raise XHSCookieExpiredError(
-                    f"小红书 Cookie 已被风控拦截 (code={code}): {msg}"
-                )
-
-        return res_json
+        return self._checked_response(response, "获取笔记详情")
 
 
 # ============ 客户端工厂 ============
@@ -206,7 +222,7 @@ class XhsNativeClient:
 def get_xhs_client() -> XhsNativeClient:
     """初始化并返回原生小红书客户端"""
     settings = get_settings()
-    if not settings.xhs_cookie:
+    if not (settings.xhs_cookie or "").strip():
         raise XHSCookieExpiredError("小红书 Cookie 未配置，请先在前端设置页完成配置")
     cookie_str = normalize_xhs_cookie(settings.xhs_cookie)
     return XhsNativeClient(cookie_str)
@@ -276,40 +292,63 @@ def get_note_detail_ssr(note_id: str) -> dict:
 
 # ============ 景点搜索核心函数 ============
 
-def _fetch_notes(city: str, keywords: str) -> list[dict]:
+def _fetch_notes(city: str, keywords: str, *, limit: int = 4, preview: bool = False) -> list[dict]:
     try:
         client = get_xhs_client()
-        result = client.search_notes(keyword=f"{city} {keywords} 旅游 景点攻略")
+        query = f"{city} {keywords} 旅游 " + ("攻略" if preview else "景点攻略")
+        result = client.search_notes(keyword=query)
         notes = []
+        seen = set()
         fetched_at = datetime.now(timezone.utc).isoformat()
-        for item in result.get("data", {}).get("items", [])[:4]:
+        for item in result.get("data", {}).get("items", []):
+            if len(seen) >= limit:
+                break
             note_id = item.get("id")
-            if item.get("model_type") != "note" or not note_id:
+            if item.get("model_type") != "note" or not note_id or note_id in seen:
                 continue
+            seen.add(note_id)
             card = item.get("note_card") or {}
-            title = card.get("display_title") or card.get("title") or ""
-            desc = card.get("desc") or ""
             try:
                 detail = client.get_note_detail(note_id, item.get("xsec_token", ""))
                 items = detail.get("data", {}).get("items", [])
-                if items:
-                    body = items[0].get("note_card") or {}
-                    title = title or body.get("title") or ""
-                    desc = body.get("desc") or desc
+                body = (items[0].get("note_card") if items else None) or {}
+                if not body.get("desc") and not card.get("desc"):
+                    body = {**body, **get_note_detail_ssr(note_id)}
             except (XHSCookieExpiredError, XHSFetchError):
                 raise
-            except Exception:
-                desc = get_note_detail_ssr(note_id).get("desc") or desc
+            except Exception as exc:
+                logger.warning("小红书详情请求失败 note_id={} error={}", note_id, type(exc).__name__)
+                body = get_note_detail_ssr(note_id)
+                if not body and not card.get("desc"):
+                    raise XHSFetchError("小红书笔记详情获取失败，请稍后重试") from exc
+            title = card.get("display_title") or card.get("title") or body.get("title") or ""
+            desc = body.get("desc") or card.get("desc") or ""
             text = f"{title}\n{desc}".strip()
             if text:
-                notes.append({"note_id": note_id, "source_kind": "xhs", "title": title or "小红书游记",
-                              "text": text, "url": f"https://www.xiaohongshu.com/explore/{note_id}",
-                              "fetched_at": fetched_at})
+                note = {"note_id": note_id, "title": title or "小红书游记", "text": text,
+                        "url": f"https://www.xiaohongshu.com/explore/{note_id}", "fetched_at": fetched_at}
+                if preview:
+                    user = card.get("user") or body.get("user") or {}
+                    stats = card.get("interact_info") or body.get("interact_info") or {}
+                    cover = card.get("cover") or {}
+                    note.update(excerpt=text[:180], author=user.get("nickname") or user.get("nick_name") or "",
+                                likes=stats.get("liked_count", ""),
+                                cover_url=cover.get("url_default") or cover.get("url") or "")
+                notes.append(note)
         return notes
     except (XHSCookieExpiredError, XHSFetchError):
         raise
     except Exception as exc:
-        raise XHSFetchError("小红书数据抓取失败") from exc
+        logger.warning("小红书数据抓取失败 error={}", type(exc).__name__)
+        raise XHSFetchError("小红书数据抓取失败，请检查网络或稍后重试") from exc
+
+
+def preview_xhs_notes(city: str, keywords: str = "景点", *, limit: int = 8,
+                      repository: KnowledgeRepository | None = None) -> list[dict]:
+    notes = _fetch_notes(city, keywords, limit=min(max(limit, 1), 12), preview=True)
+    for note in notes:
+        note["already_imported"] = repository.has_note(note["note_id"]) if repository is not None else False
+    return notes
 
 
 def _format_candidates(pois: list[dict], evidence: dict) -> str:
@@ -374,10 +413,13 @@ def search_xhs_attractions(city: str, keywords: str, language: str = "zh", evide
     if evidence is None:
         evidence = {}
     evidence.clear()
+    if isinstance(evidence, CityEvidence):
+        evidence.notice = ""
     cached = repository.get_search_cache(city, keywords)
     if cached:
         return _merge_candidates(cached["response_text"], cached["evidence"], repository.list_pois(city), evidence)
 
+    failure = ""
     if (get_settings().xhs_cookie or "").strip():
         try:
             notes = _fetch_notes(city, keywords)
@@ -386,16 +428,21 @@ def search_xhs_attractions(city: str, keywords: str, language: str = "zh", evide
                 text = _format_candidates(result["pois"], result["evidence"])
                 repository.set_search_cache(city, keywords, text, result["evidence"], ttl_days=14)
                 return _merge_candidates(text, result["evidence"], repository.list_pois(city), evidence)
-        except XHSCookieExpiredError:
+        except XHSCookieExpiredError as exc:
             local = repository.list_pois(city)
             if not local:
                 raise
-            logger.warning("小红书 Cookie 已过期，使用本地知识库 city={}", city)
+            logger.warning("小红书 Cookie 已过期，使用本地知识库 city={} error={}", city, exc)
+            if isinstance(evidence, CityEvidence):
+                evidence.notice = f"{city}：小红书登录已过期或被拦截，已使用本地知识库。可在设置中更新 Cookie。"
             return _merge_candidates("", {}, local, evidence)
         except (XHSFetchError, ExtractionError) as exc:
-            logger.warning("小红书采集失败 city={} error={}", city, type(exc).__name__)
+            logger.warning("小红书采集失败 city={} error={}", city, exc)
+            failure = "小红书抓取失败" if isinstance(exc, XHSFetchError) else "小红书攻略提取失败"
 
     local = repository.list_pois(city)
+    if failure and isinstance(evidence, CityEvidence):
+        evidence.notice = f"{city}：{failure}，" + ("已使用本地知识库。" if local else "已改用高德搜索景点。")
     if local:
         logger.info("小红书不可用，使用本地知识库 city={}", city)
         return _merge_candidates("", {}, local, evidence)
@@ -434,6 +481,11 @@ def _photo_cache_put(keyword: str, url: str) -> None:
             _photo_cache.popitem(last=False)
 
 
+def clear_xhs_photo_cache() -> None:
+    with _photo_cache_lock:
+        _photo_cache.clear()
+
+
 def get_xhs_photo_sync(keyword: str) -> str:
     """带缓存的景点图片查询入口。"""
     cached = _photo_cache_get(keyword)
@@ -466,6 +518,7 @@ def _fetch_xhs_photo(keyword: str) -> str:
                 break
 
         if not target_note_id:
+            logger.info("小红书搜图无候选 code={} msg={}", res_json.get("code"), "未找到笔记")
             return ""
 
         # 方案 A: 通过原生 API 获取笔记详情和图片
@@ -492,36 +545,22 @@ def _fetch_xhs_photo(keyword: str) -> str:
                         or first_img.get("url_pre", "")
                         or first_img.get("url", "")
                     )
-        except Exception:
-            pass
+        except XHSCookieExpiredError:
+            raise
+        except XHSFetchError as exc:
+            logger.warning("小红书单图详情失败 error={}", exc)
+        except Exception as exc:
+            logger.warning("小红书单图详情失败 error={}", type(exc).__name__)
 
         # 方案 B: 降级到 SSR 抓取
-        url = f"https://www.xiaohongshu.com/explore/{target_note_id}"
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        }
-        resp = httpx.get(url, headers=headers, timeout=10, trust_env=False)
+        images = get_note_detail_ssr(target_note_id).get("imageList") or []
+        if images:
+            first = images[0]
+            return first.get("urlDefault") or first.get("urlPattern") or first.get("url") or ""
+        logger.info("小红书单图无可用图片 note_id={}", target_note_id)
 
-        match = re.search(r'window\.__INITIAL_STATE__=({.*?})</script>', resp.text)
-        if match:
-            state_json_str = match.group(1).replace("undefined", "null")
-            state_json = json.loads(state_json_str)
-            note_data = (
-                state_json.get("note", {})
-                .get("noteDetailMap", {})
-                .get(target_note_id, {})
-                .get("note", {})
-            )
-            img_list = note_data.get("imageList", [])
-            if img_list:
-                first_img = (
-                    img_list[0].get("urlDefault")
-                    or img_list[0].get("urlPattern")
-                    or img_list[0].get("url")
-                )
-                if first_img:
-                    return first_img
-
+    except (XHSCookieExpiredError, XHSFetchError) as exc:
+        logger.warning("小红书单图抓取失败 error={}", exc)
     except Exception as e:
         logger.warning("小红书单图抓取失败 error={}", type(e).__name__)
     return ""

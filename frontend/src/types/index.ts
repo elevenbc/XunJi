@@ -107,6 +107,8 @@ export interface WeatherInfo {
 }
 
 export interface TripPlan {
+  focus_notes?: string
+  collection_notices?: string[]
   city: string
   cities?: string[]
   start_date: string
@@ -382,6 +384,38 @@ export interface CityKnowledgeGraphData extends KnowledgeGraphData {
     nearby_edge_count: number
     top_hubs: { poi_key: string; name: string; score: number }[]
   }
+}
+
+export interface XhsNotePreview {
+  note_id: string
+  title: string
+  text: string
+  excerpt: string
+  url: string
+  author: string
+  likes: string | number
+  cover_url: string
+  fetched_at: string
+  already_imported: boolean
+}
+
+export interface XhsSearchResponse {
+  success: boolean
+  city: string
+  keywords: string
+  items: XhsNotePreview[]
+}
+
+export interface XhsIngestRequest {
+  city: string
+  keywords?: string
+  notes: Pick<XhsNotePreview, 'note_id' | 'title' | 'url' | 'text' | 'fetched_at'>[]
+}
+
+export interface XhsCookieStatus {
+  valid: boolean
+  reason?: 'unconfigured' | 'expired' | 'error'
+  message: string
 }
 
 export interface GuideImportRequest {

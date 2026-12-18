@@ -3,13 +3,22 @@ import { computed, ref, watch } from 'vue'
 import { ArrowDown, BedDouble, CalendarDays, CloudSun, ListChecks, Sparkles, TrainFront, Utensils } from 'lucide-vue-next'
 import { useTripStore } from '@/stores/trip'
 import { errorMessage } from '@/services/errors'
-import { mealNames, resolveDayEndpoints, sourceLink } from '@/utils/tripDetails'
+import { extractFocusTerms, matchesFocusTerms, mealNames, resolveDayEndpoints, sourceLink } from '@/utils/tripDetails'
+import type { Attraction } from '@/types'
 import AttractionCard from './AttractionCard.vue'
 import SourceList from './SourceList.vue'
 import { editDay } from './dayEdits'
 
 const props = defineProps<{ visible: boolean }>()
+defineEmits<{ 'open-settings': [] }>()
 const trip = useTripStore()
+const notes = computed(() => trip.draftPlan?.focus_notes?.trim())
+const terms = computed(() => extractFocusTerms(notes.value))
+function isFocus(stop: Attraction) {
+  return matchesFocusTerms([stop.name, stop.name_zh, stop.category, stop.address, stop.description].join(' '), terms.value)
+}
+const focusCount = computed(() => trip.draftPlan?.days.reduce(
+  (count, d) => count + d.attractions.filter(isFocus).length, 0) ?? 0)
 const day = computed(() => trip.currentDay)
 const index = computed(() => trip.selectedDayIndex)
 const endpoints = computed(() => trip.draftPlan && resolveDayEndpoints(trip.draftPlan, index.value))
@@ -98,6 +107,17 @@ async function run(replan: boolean) {
     </nav>
 
     <template v-if="day">
+      <div v-if="notes" class="mb-3 space-y-1 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3">
+        <div class="flex flex-wrap items-center justify-between gap-2 text-amber-900 dark:text-amber-200">
+          <strong>★ 核心备注重点</strong>
+          <span class="text-xs">全程匹配 {{ focusCount }} 个景点</span>
+        </div>
+        <p class="whitespace-pre-wrap text-[13px] wrap-anywhere">{{ notes }}</p>
+      </div>
+      <div v-for="notice in trip.draftPlan?.collection_notices" :key="notice" class="warning mb-3" role="status">
+        {{ notice }}
+        <button v-if="notice.includes('Cookie')" class="underline" @click="$emit('open-settings')">打开设置更新 Cookie</button>
+      </div>
       <div class="panel mb-4 space-y-3 p-4 sm:p-5">
         <div class="flex flex-wrap items-center gap-2">
           <h2 class="heading"><CalendarDays />{{ day.date }}</h2>
@@ -129,7 +149,10 @@ async function run(replan: boolean) {
           <input v-model.trim="instruction" class="field" maxlength="2000" aria-label="重规划要求" placeholder="例如，减少步行，增加博物馆" />
           <button class="primary" :disabled="!canCheck || allLocked || !instruction">开始重规划</button>
         </form>
-        <p v-if="progress || message" role="status" class="accent text-[13px]">{{ progress || message }}</p>
+        <p v-if="progress || message" role="status" class="accent text-[13px]">
+          {{ progress || message }}
+          <button v-if="/Cookie|认证失败/i.test(message)" class="underline" @click="$emit('open-settings')">打开设置更新 Cookie</button>
+        </p>
         <p v-if="day.schedule_stale" class="warning">安排已变更，请重新检查当天时间和路程。</p>
         <div v-if="day.warnings?.length" class="warning space-y-1">
           <strong>当日提醒 · {{ day.warnings.length }}</strong>
@@ -160,7 +183,7 @@ async function run(replan: boolean) {
             <ArrowDown :size="14" />{{ stop.travel_minutes != null ? '路程 ' + stop.travel_minutes + ' 分钟' : '路程待核实' }}
           </div>
           <AttractionCard :stop="stop" :city="day.city || trip.draftPlan?.city" :index="i" :day-index="index" :count="day.attractions.length" :busy="trip.busy"
-            :active="trip.selectedAttractionKey === index + ':' + i" :warnings="day.warnings"
+            :active="trip.selectedAttractionKey === index + ':' + i" :warnings="day.warnings" :is-focus="isFocus(stop)"
             @select="trip.selectAttraction(index, i)" @edit="editDay(trip, $event)" />
         </li>
         <li aria-label="当日终点">

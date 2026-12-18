@@ -99,7 +99,7 @@ onUnmounted(() => media?.removeEventListener('change', resize))
         :aria-pressed="!timeline && panel === tab.id" @click="switchPane(tab.id)">{{ tab.short }}</button>
     </nav>
     <div class="grid min-h-0 flex-1 grid-cols-1 grid-rows-1 gap-4 px-2 lg:grid-cols-12 lg:px-5">
-      <DayTimelinePane v-show="showTimeline" :visible="showTimeline" class="lg:col-span-6" />
+      <DayTimelinePane v-show="showTimeline" :visible="showTimeline" class="lg:col-span-6" @open-settings="$emit('open-settings')" />
       <aside v-if="showPanel" class="panel my-3 flex min-h-0 flex-col gap-4 p-3 sm:p-4 lg:sticky lg:top-3 lg:col-span-6 lg:mb-5">
         <nav class="hidden shrink-0 gap-2 border-b pb-3 lg:flex" aria-label="行程详情">
           <button v-for="tab in panes" :key="tab.id" class="chip min-h-10"

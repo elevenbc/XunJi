@@ -16,6 +16,7 @@ from ...planner.route_optimizer import optimize_plan_routes
 from ...services.domestic_trip_service import DomesticMapClient, check_day, check_plan, recalculate_budget
 from ...services.knowledge_graph_service import build_knowledge_graph
 from ...services.task_manager import TripTaskManager
+from ...services.xhs_service import XHSCookieExpiredError
 from ...storage.trip_repository import RevisionConflict
 
 
@@ -141,17 +142,11 @@ async def _run_trip_planning(task_id: str, request: TripRequest):
         )
 
     except Exception as e:
-        logger.exception("旅行规划任务 {} 失败", task_id)
-
-        # 针对小红书 Cookie 过期异常做出特殊处理返回给前端
-        try:
-            from ...services.xhs_service import XHSCookieExpiredError
-
-            if isinstance(e, XHSCookieExpiredError):
-                error_msg = f"【认证失败】{str(e)}"
-            else:
-                error_msg = str(e)
-        except ImportError:
+        if isinstance(e, XHSCookieExpiredError):
+            error_msg = f"【认证失败】{e} 也可清空 Cookie 并保存，使用本地知识库或高德规划。"
+            logger.warning("旅行规划任务 {} 失败 {}", task_id, error_msg)
+        else:
+            logger.exception("旅行规划任务 {} 失败", task_id)
             error_msg = str(e)
 
         task_manager.update_task(
@@ -259,6 +254,8 @@ async def _run_day_replanning(task_id: str, plan_id: str, request: TripDayReques
             message="单日重规划完成，保存后生效", result=result)
     except Exception as error:
         detail = error.detail if isinstance(error, HTTPException) else "单日重规划失败，原行程已保留。请检查服务配置后重试。"
+        if isinstance(error, XHSCookieExpiredError):
+            detail = f"【认证失败】{error}"
         task_manager.update_task(task_id, status="failed", stage="failed", progress=100, message=detail, error=detail)
 
 

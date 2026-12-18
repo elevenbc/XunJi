@@ -3,6 +3,30 @@ import type { Attraction, Budget, Hotel, Location, SourceReference, TripPlan } f
 export const sourceNames = { xhs: '小红书', amap: '高德核验', note: '导入攻略' }
 export const mealNames = { breakfast: '早餐', lunch: '午餐', dinner: '晚餐', snack: '小吃' }
 
+// Keep tokenization aligned with extract_focus_terms in planner/prompts.py.
+const focusFiller = /一定要|必须|重点|主要|希望|想要|优先|安排|多玩|深度|游览|游玩|偏向|最好|可以|一些|尽量|我们|这次|喜欢|参观|打卡|体验|品尝|以及|还有|然后|[一二两三四五六七八九十半\d]+天|带父母|带孩子|带老人|出行|每天|点后出发|[是的在去玩想要也请看吃逛]/g
+const priority = (text: string) => Number(/重点|优先|必须|一定要/.test(text))
+
+export function extractFocusTerms(focusNotes?: string): string[] {
+  const terms = new Map<string, string>()
+  const clauses = focusNotes?.match(/[\u4e00-\u9fffA-Za-z0-9]+/g) ?? []
+  clauses.sort((a, b) => priority(b) - priority(a))
+  for (const clause of clauses) {
+    if (/不要|不想|别去|不去|不吃|避开|避免|少走|不安排/.test(clause)) continue
+    for (const term of clause.replace(focusFiller, ' ').split(/(?<=\S\S)[和与](?=\S\S)|\s+/)) {
+      if (term.length < 2 || term.length > 16 || /^\d+$/.test(term)) continue
+      if (!terms.has(term.toLowerCase())) terms.set(term.toLowerCase(), term)
+      if (terms.size === 4) return [...terms.values()]
+    }
+  }
+  return [...terms.values()]
+}
+
+export function matchesFocusTerms(text: string, terms: string[]): boolean {
+  const value = text.toLowerCase()
+  return terms.some(term => !!term && value.includes(term.toLowerCase()))
+}
+
 export function sourceLink(url: string, kind: SourceReference['kind'] = 'note') {
   try {
     const parsed = new URL(url)

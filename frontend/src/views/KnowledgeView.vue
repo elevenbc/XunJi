@@ -2,13 +2,16 @@
 import { computed, defineAsyncComponent, onMounted, reactive, ref, watch } from 'vue'
 import {
   BookOpen, CheckCircle2, CircleAlert, ClipboardPaste, Clock, ExternalLink, FileText, MapPin,
-  MapPinned, Network, RefreshCw, Trash2,
+  MapPinned, Network, RefreshCw, Search, Trash2,
 } from 'lucide-vue-next'
 import PageIntro from '@/components/layout/PageIntro.vue'
+import XhsSearchPanel from '@/components/knowledge/XhsSearchPanel.vue'
 import { useKnowledgeStore } from '@/stores/knowledge'
 import type { KnowledgePoi } from '@/types'
 import { sourceLink as link } from '@/utils/tripDetails'
 
+defineEmits<{ 'open-settings': [] }>()
+const manual = ref(false)
 const CityGraph = defineAsyncComponent(() => import('@/components/knowledge/CityGraph.vue'))
 const store = useKnowledgeStore()
 const tabs = [['景点与避坑卡片', MapPinned], ['城市文旅知识图谱', Network], ['原始笔记记录', FileText]] as const
@@ -53,8 +56,17 @@ onMounted(refresh)
   </p>
   <div class="grid items-start gap-6 lg:grid-cols-[minmax(320px,2fr)_minmax(0,4fr)]">
     <aside class="grid min-w-0 gap-5">
-      <form class="panel space-y-4" @submit.prevent="submit">
-        <h2 class="heading"><ClipboardPaste />导入攻略</h2>
+      <section class="panel space-y-4">
+        <div class="grid grid-cols-2 gap-1 rounded-xl bg-(--canvas) p-1" aria-label="攻略来源">
+          <button class="chip justify-center border-transparent px-1 text-[13px]" :aria-pressed="!manual" @click="manual = false">
+            <Search :size="15" />主动搜小红书
+          </button>
+          <button class="chip justify-center border-transparent px-1 text-[13px]" :aria-pressed="manual" @click="manual = true">
+            <ClipboardPaste :size="15" />手动粘贴导入
+          </button>
+        </div>
+        <XhsSearchPanel v-show="!manual" @open-settings="$emit('open-settings')" />
+        <form v-show="manual" class="space-y-4" @submit.prevent="submit">
         <fieldset class="space-y-3" :disabled="store.importing">
           <label class="block">城市<input v-model.trim="guide.city" class="field mt-1" required placeholder="例如，西安" /></label>
           <label class="block">标题 <span class="muted text-xs">选填</span>
@@ -71,7 +83,8 @@ onMounted(refresh)
         <p v-if="result" class="accent flex gap-2 rounded-lg bg-(--tint) p-3 text-[13px]" role="status">
           <CheckCircle2 class="shrink-0" :size="17" />{{ result }}
         </p>
-      </form>
+        </form>
+      </section>
       <section class="panel">
         <div class="mb-3 flex items-center justify-between">
           <h2 class="heading"><MapPin />已沉淀城市</h2>
@@ -132,8 +145,12 @@ onMounted(refresh)
             <div class="flex flex-wrap gap-3 text-xs">
               <template v-for="(source, index) in poi.sources" :key="index">
                 <a v-if="link(source.url, source.kind)" :href="link(source.url, source.kind)" :title="source.title" target="_blank" rel="noopener noreferrer"
-                  class="accent inline-flex items-center gap-1 hover:underline">{{ sourceNames[source.kind] }} <ExternalLink :size="12" /></a>
-                <button v-else class="accent" :title="source.title" @click="tab = 2">{{ sourceNames[source.kind] }} · 查看笔记</button>
+                  class="accent inline-flex min-w-0 items-center gap-1 hover:underline">
+                  <span class="badge shrink-0">{{ sourceNames[source.kind] }}</span>{{ source.title || '查看原文' }} <ExternalLink class="shrink-0" :size="12" />
+                </a>
+                <button v-else class="accent text-left" :title="source.title" @click="tab = 2">
+                  <span class="badge">{{ sourceNames[source.kind] }}</span> {{ source.title || '查看笔记' }}
+                </button>
               </template>
             </div>
           </article>

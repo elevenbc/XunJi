@@ -153,8 +153,8 @@ function submit() {
       </div>
     </fieldset>
     <label class="block">
-      <span class="label">补充要求 <span class="muted ml-1 text-xs font-normal">选填</span></span>
-      <textarea v-model.trim="extra" rows="2" class="field resize-y" placeholder="例如，带父母出行，每天 9 点后出发，尽量少走路…" />
+      <span class="label">核心备注与补充要求 <span class="muted ml-1 text-xs font-normal">选填 · 优先安排</span></span>
+      <textarea v-model.trim="extra" rows="2" class="field resize-y" placeholder="例如，喀纳斯是重点，想深度玩两天。带父母出行，尽量少走路…" />
     </label>
     <button class="primary w-full gap-2.5 py-3 text-[15px] font-semibold" :disabled="total > 30"><Sparkles :size="18" />生成可执行行程</button>
   </form>

@@ -8,7 +8,7 @@ import { useTripStore } from '@/stores/trip'
 import * as api from '@/services/api'
 import { cacheTrip, cachedTrip } from '@/platform/tripSession'
 import { formatTripAsMarkdown } from '@/utils/exportMarkdown'
-import { parseTravelSuggestions, resolveDayEndpoints } from '@/utils/tripDetails'
+import { extractFocusTerms, matchesFocusTerms, parseTravelSuggestions, resolveDayEndpoints } from '@/utils/tripDetails'
 import { editDay } from '@/components/workbench/dayEdits'
 import type { CopilotResponse, TripPlanResponse } from '@/types'
 
@@ -295,6 +295,25 @@ describe('trip workbench', () => {
     for (const tip of tips) {
       expect(root.find('li', el => el.content.includes(tip.label)).content).toContain(tip.text)
     }
+  })
+
+  it('highlights matching remark stops and counts matches across days', async () => {
+    expect(extractFocusTerms('喀纳斯是重点，想深度玩两天')).toEqual(['喀纳斯'])
+    expect(extractFocusTerms('禾木、禾木和早茶，想去迪士尼，博物馆，兵马俑')).toEqual(['禾木', '早茶', '迪士尼', '博物馆'])
+    expect(extractFocusTerms('不去迪士尼')).toEqual([])
+    expect(matchesFocusTerms('Kanas Lake', ['kanas'])).toBe(true)
+    expect(matchesFocusTerms('天坛', [])).toBe(false)
+    const response = fixture()
+    response.data!.focus_notes = '故宫是重点，想去西安城墙'
+    response.data!.collection_notices = ['北京：小红书登录已过期，已使用本地知识库。']
+    const { root } = await setup(true, '', response)
+    expect(root.content).toContain('核心备注重点')
+    expect(root.content).toContain(response.data!.focus_notes)
+    expect(root.content).toContain('全程匹配 2 个景点')
+    expect(root.content).toContain('已使用本地知识库')
+    const card = (i: number) => root.find('article', el => el.props['data-stop'] === i)
+    expect(card(0).content).toContain('★ 备注重点')
+    expect(card(1).content).not.toContain('★ 备注重点')
   })
 
   it('shows source titles in cards and popups, and deduplicates the day summary with safe links', async () => {

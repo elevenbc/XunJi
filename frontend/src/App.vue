@@ -29,8 +29,7 @@ watch(() => route.name, () => { settingsOpen.value = false })
   <div class="workbench min-h-dvh">
     <AppHeader @settings="settingsOpen = true" />
     <main :class="route.name === 'Result' ? 'w-full' : 'frame pb-12'">
-      <RouterView v-if="route.name === 'Result'" @open-settings="settingsOpen = true" />
-      <RouterView v-else />
+      <RouterView @open-settings="settingsOpen = true" />
     </main>
     <SettingsModal v-if="settingsOpen" @close="settingsOpen = false" @saved="refreshData" />
   </div>

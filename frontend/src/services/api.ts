@@ -17,6 +17,9 @@ import type {
   TripPlanResponse,
   TripPlan,
   TripTaskEvent,
+  XhsCookieStatus,
+  XhsIngestRequest,
+  XhsSearchResponse,
 } from '@/types'
 import { i18n } from '@/i18n'
 import { readLocal, writeLocal, runtimeOrigin, notifySettingsChange } from '@/platform/runtime'
@@ -206,6 +209,10 @@ export function fetchAttractionPhoto(name: string, city?: string): Promise<strin
   return request
 }
 
+export async function testXhsCookie(baseURL?: string) {
+  return (await apiClient.post<XhsCookieStatus>('/api/settings/test-xhs', null, { baseURL, timeout: 25000 })).data
+}
+
 export async function getBackendRuntimeSettings(baseURL?: string): Promise<BackendRuntimeSettings> {
   try {
     const response = await apiClient.get<RuntimeSettingsApiResponse>('/api/settings', { baseURL, timeout: 15000 })
@@ -259,6 +266,7 @@ export async function saveRuntimeSettings(settings: RuntimeSettings): Promise<Ru
     openai_model: settings.openai_model,
   }
   const backend = await updateBackendRuntimeSettings(updates, targetApiBaseUrl)
+  attractionPhotos.clear()
   const apiBaseUrl = setRuntimeApiBaseUrl(targetApiBaseUrl)
   const mapJsKey = setRuntimeMapJsKey(settings.vite_amap_web_js_key || backend.vite_amap_web_js_key)
   setRuntimeGoogleMapsApiKey(settings.google_maps_api_key || backend.google_maps_api_key)
@@ -524,6 +532,14 @@ export async function listPlanRevisions(planId: string) {
 
 export async function getPlanRevision(planId: string, revision: number) {
   return (await apiClient.get<TripPlanResponse>(`${planPath(planId)}/revisions/${revision}`)).data
+}
+
+export async function searchXhsKnowledgeNotes(payload: { city: string; keywords?: string; limit?: number }) {
+  return (await apiClient.post<XhsSearchResponse>('/api/knowledge/xhs/search', payload)).data
+}
+
+export async function ingestSelectedXhsNotes(payload: XhsIngestRequest) {
+  return (await apiClient.post<GuideImportResponse>('/api/knowledge/xhs/ingest', payload)).data
 }
 
 export async function importKnowledgeGuide(payload: GuideImportRequest) {
