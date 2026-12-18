@@ -1,0 +1,161 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue'
+import dayjs from 'dayjs'
+import {
+  MapPin, Minus, Plus, X, TrainFront, BedDouble, Sparkles, CalendarDays, ArrowRight, ChevronDown,
+  Landmark, Utensils, Building2, Mountain, UsersRound, Footprints, MoonStar, Compass, SlidersHorizontal,
+} from 'lucide-vue-next'
+import type { CityStay, TripFormData } from '@/types'
+
+const emit = defineEmits<{ generate: [payload: TripFormData] }>()
+const popular = ['北京', '西安', '成都', '杭州', '上海', '南京', '重庆', '苏州', '厦门', '长沙']
+const transport = ['公共交通', '自驾', '步行优先', '打车/网约车']
+const hotels = ['舒适型酒店', '经济型酒店', '高端酒店', '特色民宿']
+const interests = [
+  ['历史文化', Landmark], ['地道美食', Utensils], ['博物馆/展馆', Building2], ['自然风光', Mountain],
+  ['亲子休闲', UsersRound], ['城市漫步', Footprints], ['夜景打卡', MoonStar], ['小众避坑', Compass],
+] as const
+const stays = ref<CityStay[]>([{ city: '', days: 3 }])
+const multi = ref(false)
+const activeIndex = ref(0)
+const destinations = computed(() => multi.value ? stays.value : stays.value.slice(0, 1))
+const total = computed(() => destinations.value.reduce((sum, stay) => sum + stay.days, 0))
+const today = dayjs().format('YYYY-MM-DD')
+const start = ref(today)
+const end = computed(() => start.value ? dayjs(start.value).add(total.value - 1, 'day').format('YYYY-MM-DD') : '')
+const transportation = ref(transport[0])
+const accommodation = ref(hotels[0])
+const preferences = ref<string[]>([])
+const extra = ref('')
+
+function addCity() {
+  stays.value.push({ city: '', days: Math.min(2, 30 - total.value) })
+  activeIndex.value = stays.value.length - 1
+}
+
+function switchMode(enabled: boolean) {
+  multi.value = enabled
+  activeIndex.value = 0
+  if (enabled && stays.value.length === 1) addCity()
+}
+
+function removeCity(index: number) {
+  stays.value.splice(index, 1)
+  activeIndex.value = 0
+  if (stays.value.length === 1) multi.value = false
+}
+
+function pick(city: string) {
+  if (multi.value && destinations.value.some(stay => stay.city === city)) return
+  const blank = destinations.value.findIndex(stay => !stay.city)
+  if (multi.value && blank < 0) {
+    if (total.value >= 30) return
+    addCity()
+  }
+  const index = blank < 0 ? activeIndex.value : blank
+  stays.value[index].city = city
+}
+
+function togglePreference(item: string) {
+  preferences.value = preferences.value.includes(item)
+    ? preferences.value.filter(value => value !== item)
+    : [...preferences.value, item]
+}
+
+function submit() {
+  emit('generate', {
+    city: destinations.value[0].city,
+    cities: destinations.value.map(({ city, days }) => ({ city, days })),
+    start_date: start.value, end_date: end.value, travel_days: total.value,
+    transportation: transportation.value, accommodation: accommodation.value,
+    preferences: [...preferences.value], free_text_input: extra.value, language: 'zh',
+  })
+}
+</script>
+
+<template>
+  <form class="panel space-y-5" @submit.prevent="submit">
+    <div class="flex items-center justify-between">
+      <h2 class="heading"><SlidersHorizontal />行程设置</h2>
+      <div class="flex rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
+        <button v-for="(mode, i) in ['单城市', '多城市']" :key="mode" type="button" :aria-pressed="multi === !!i"
+          class="rounded-md px-3 py-1 text-[13px] font-medium muted aria-pressed:bg-(--surface) aria-pressed:text-(--accent) aria-pressed:shadow-sm"
+          @click="switchMode(!!i)">{{ mode }}</button>
+      </div>
+    </div>
+    <div>
+      <div class="label flex items-center justify-between">
+        <label for="city-0">目的地与停留天数</label>
+        <button v-if="multi" class="accent flex items-center gap-1 text-xs" :disabled="total >= 30" type="button" @click="addCity">
+          <Plus :size="15" />添加城市
+        </button>
+      </div>
+      <div v-for="(stay, i) in destinations" :key="i" class="mb-2 flex items-center gap-2 sm:gap-3">
+        <div class="relative min-w-0 flex-1">
+          <MapPin class="accent absolute top-3 left-3" :size="17" />
+          <input :id="'city-' + i" v-model.trim="stay.city" required pattern=".*\S.*" class="field pl-10"
+            :aria-label="'目的地 ' + (i+1)" placeholder="输入国内城市，如西安" @focus="activeIndex = i" />
+        </div>
+        <div class="flex h-10 items-center rounded-lg border">
+          <button type="button" class="icon-btn" :disabled="stay.days <= 1" :aria-label="'减少第' + (i+1) + '站天数'" @click="stay.days--"><Minus :size="16" /></button>
+          <span class="w-11 text-center font-medium tabular-nums">{{ stay.days }} 天</span>
+          <button type="button" class="icon-btn" :disabled="stay.days >= 15 || total >= 30" :aria-label="'增加第' + (i+1) + '站天数'" @click="stay.days++"><Plus :size="16" /></button>
+        </div>
+        <button v-if="multi" type="button" class="icon-btn w-6" :aria-label="'移除第' + (i+1) + '站'" @click="removeCity(i)"><X :size="16" /></button>
+      </div>
+      <div class="mt-3 flex flex-wrap items-center gap-1.5">
+        <span class="muted mr-1 text-xs">热门</span>
+        <button v-for="city in popular" :key="city" type="button" :aria-pressed="destinations.some(stay => stay.city === city)"
+          class="chip rounded-full border-transparent bg-slate-100 px-2.5 py-1 text-xs dark:bg-slate-800" @click="pick(city)">{{ city }}</button>
+      </div>
+      <p v-if="total > 30" role="alert" class="danger mt-2 text-xs">行程超过 30 天，请减少停留天数。</p>
+      <p v-else-if="multi" class="muted mt-2 text-xs">按列表顺序游览，每站最多 15 天，全程最多 30 天。</p>
+    </div>
+    <div class="grid grid-cols-2 items-end gap-3 sm:gap-5">
+      <label class="min-w-0"><span class="label">出发日期</span>
+        <span class="relative block">
+          <CalendarDays :size="17" class="muted pointer-events-none absolute top-3 left-3 hidden sm:block" />
+          <input v-model="start" type="date" required :min="today" class="field h-10 px-2 sm:pl-10" />
+        </span>
+      </label>
+      <div>
+        <div class="label flex flex-wrap justify-between">结束日期 <span class="accent text-[13px]">共 {{ total }} 天</span></div>
+        <div class="flex h-10 items-center gap-2 rounded-lg border bg-(--canvas) px-3 muted">
+          <ArrowRight :size="16" class="hidden sm:inline" />{{ end || '自动计算' }}
+        </div>
+      </div>
+      <label><span class="label">交通方式</span>
+        <span class="relative block">
+          <TrainFront class="muted pointer-events-none absolute top-3 left-3 hidden sm:block" :size="17" />
+          <select v-model="transportation" class="field appearance-none pr-6 sm:pl-10">
+            <option v-for="value in transport" :key="value">{{ value }}</option>
+          </select>
+          <ChevronDown :size="16" class="muted pointer-events-none absolute top-3 right-2" />
+        </span>
+      </label>
+      <label><span class="label">住宿偏好</span>
+        <span class="relative block">
+          <BedDouble class="muted pointer-events-none absolute top-3 left-3 hidden sm:block" :size="17" />
+          <select v-model="accommodation" class="field appearance-none pr-6 sm:pl-10">
+            <option v-for="value in hotels" :key="value">{{ value }}</option>
+          </select>
+          <ChevronDown :size="16" class="muted pointer-events-none absolute top-3 right-2" />
+        </span>
+      </label>
+    </div>
+    <fieldset>
+      <legend class="label">旅行偏好 <span class="muted ml-1 text-xs font-normal">可多选</span></legend>
+      <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+        <button v-for="[item, icon] in interests" :key="item" type="button" class="chip gap-1.5 px-1 py-2"
+          :aria-pressed="preferences.includes(item)" @click="togglePreference(item)">
+          <component :is="icon" :size="15" />{{ item }}
+        </button>
+      </div>
+    </fieldset>
+    <label class="block">
+      <span class="label">补充要求 <span class="muted ml-1 text-xs font-normal">选填</span></span>
+      <textarea v-model.trim="extra" rows="2" class="field resize-y" placeholder="例如，带父母出行，每天 9 点后出发，尽量少走路…" />
+    </label>
+    <button class="primary w-full gap-2.5 py-3 text-[15px] font-semibold" :disabled="total > 30"><Sparkles :size="18" />生成可执行行程</button>
+  </form>
+</template>

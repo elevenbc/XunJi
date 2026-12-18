@@ -35,7 +35,7 @@ export interface Attraction {
 }
 
 export interface SourceReference {
-  kind: 'xhs' | 'amap'
+  kind: 'xhs' | 'amap' | 'note'
   title: string
   url: string
   fetched_at: string
@@ -202,6 +202,18 @@ export interface RuntimeSettings {
 // ============ 知识图谱类型 ============
 
 export interface GraphNode {
+  node_type?: string
+  day_index?: number
+  attraction_index?: number
+  has_warning?: boolean
+  warnings?: string[]
+  reservation_required?: boolean
+  reservation_tips?: string
+  location?: Location
+  sources_count?: number
+  url?: string
+  kind?: string
+  source_kind?: SourceReference['kind']
   id: string
   name: string
   category: number
@@ -211,6 +223,13 @@ export interface GraphNode {
 }
 
 export interface GraphEdge {
+  edge_type?: string
+  travel_minutes?: number | null
+  relation?: string
+  weight?: number
+  distance_km?: number | null
+  url?: string
+  kind?: SourceReference['kind']
   source: string
   target: string
   label?: string
@@ -218,6 +237,7 @@ export interface GraphEdge {
 
 export interface GraphCategory {
   name: string
+  itemStyle?: { color: string }
 }
 
 export interface KnowledgeGraphData {
@@ -242,4 +262,106 @@ export interface TripChatRequest {
 export interface TripChatResponse {
   success: boolean
   reply: string
+}
+
+export interface PlanRevisionSummary {
+  plan_id: string
+  revision: number
+  change_summary: string
+  created_at: string
+}
+
+export interface KnowledgeCitySummary {
+  city: string
+  poi_count: number
+  note_count: number
+  edge_count: number
+  last_updated: string
+}
+
+export interface KnowledgePoi {
+  poi_key: string
+  city: string
+  name: string
+  category: string
+  zone: string
+  address: string
+  longitude: number | null
+  latitude: number | null
+  recommended_duration: number
+  summary: string
+  pitfalls: string
+  reservation_required: boolean
+  reservation_tips: string
+  tags: string[]
+  sources: SourceReference[]
+  mention_count: number
+  updated_at: string
+}
+
+export interface KnowledgeEdge {
+  id: number
+  city: string
+  source_poi_key: string
+  target_poi_key: string
+  relation: string
+  weight: number
+  evidence_note_id: string
+  metadata: Record<string, unknown>
+  updated_at: string
+}
+
+export interface KnowledgeNote {
+  note_id: string
+  city: string
+  source_kind: string
+  title: string
+  url: string
+  raw_text: string
+  keywords: string
+  fetched_at: string
+  expires_at: string | null
+}
+
+export interface KnowledgeCityDetail {
+  city: string
+  pois: KnowledgePoi[]
+  edges: KnowledgeEdge[]
+  notes: KnowledgeNote[]
+}
+
+export interface KnowledgeFilters {
+  category?: string
+  tag?: string
+  limit?: number
+}
+
+export interface CityKnowledgeGraphData extends KnowledgeGraphData {
+  city: string
+  stats: {
+    city: string
+    node_count: number
+    edge_count: number
+    poi_count: number
+    zone_count: number
+    paired_edge_count: number
+    nearby_edge_count: number
+    top_hubs: { poi_key: string; name: string; score: number }[]
+  }
+}
+
+export interface GuideImportRequest {
+  city: string
+  content: string
+  title?: string
+  url?: string
+}
+
+export interface GuideImportResponse {
+  success: boolean
+  city: string
+  notes_saved: number
+  pois_saved: number
+  edges_saved: number
+  pois: KnowledgePoi[]
 }

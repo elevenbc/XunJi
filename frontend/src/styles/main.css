@@ -1,0 +1,83 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: Inter, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --color-teal-600: #0d9488;
+  --color-amber-600: #d97706;
+  --color-rose-600: #e11d48;
+}
+
+@layer base {
+  :root {
+    --canvas: #f8fafc;
+    --surface: #fff;
+    --line: #e2e8f0;
+    --ink: #0f172a;
+    --muted: #58697f;
+    --accent: #0f766e;
+    --tint: #effbf9;
+  }
+
+  html.dark {
+    --canvas: #080f1e;
+    --surface: #0f1b30;
+    --line: #293951;
+    --ink: #f1f5f9;
+    --muted: #a4b5cc;
+    --accent: #5eead4;
+    --tint: #103337;
+  }
+
+  .workbench {
+    background: var(--canvas);
+    color: var(--ink);
+    font: 14px/1.55 var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .dark .workbench { color-scheme: dark; }
+  .workbench, .workbench * {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, var(--muted) 32%, transparent) transparent;
+    border-color: var(--line);
+  }
+  .workbench :is(button, a, select) { cursor: pointer; }
+  .workbench :disabled { opacity: .5; cursor: not-allowed; }
+  .workbench :focus-visible { outline: 2px solid #14b8a6; outline-offset: 3px; }
+  .workbench dialog { color: inherit; }
+  html:has(.workbench dialog[open]) { overflow: hidden; }
+  @media (prefers-reduced-motion: no-preference) {
+    .workbench, .workbench :is(header, button, a, section, article, dialog, input, select, textarea) {
+      transition: background-color .2s, color .2s, border-color .2s, box-shadow .2s;
+    }
+  }
+}
+
+@layer components {
+  .frame { @apply mx-auto w-full max-w-[1224px] px-4 sm:px-7 lg:px-9; }
+  .panel {
+    @apply min-w-0 rounded-2xl border bg-(--surface) p-5 sm:p-6;
+    box-shadow: 0 2px 5px #0f172a03, 0 4px 16px #0f172a03;
+  }
+  .heading { @apply flex items-center gap-2.5 text-lg font-semibold tracking-tight; }
+  .heading svg { @apply size-5 text-(--accent); }
+  .muted { @apply text-(--muted); }
+  .accent { @apply text-(--accent); }
+  .label { @apply mb-2 block font-medium; }
+  .field {
+    @apply block min-h-10 w-full min-w-0 rounded-lg border bg-(--surface) px-3 py-2 text-sm font-normal text-(--ink)
+           placeholder:text-slate-400 hover:border-slate-400 focus:border-teal-600 focus:ring-3 focus:ring-teal-500/10 focus:outline-none;
+  }
+  .primary, .secondary, .chip, .icon-btn {
+    @apply inline-flex shrink-0 items-center justify-center gap-2 rounded-lg font-medium;
+  }
+  .primary { @apply min-h-10 bg-teal-600 px-4 py-2 text-white hover:bg-teal-700 active:bg-teal-800; }
+  .secondary { @apply min-h-10 border px-3 py-2 hover:border-teal-500 hover:text-(--accent); }
+  .icon-btn { @apply size-9 text-(--muted) hover:bg-slate-100 hover:text-(--ink) dark:hover:bg-slate-800; }
+  .chip { @apply border bg-(--surface) px-3 py-1.5 text-[13px] text-(--muted) hover:border-teal-500 hover:text-(--accent); }
+  .chip[aria-pressed=true] { @apply border-teal-600 bg-(--tint) text-(--accent); }
+  .badge { @apply inline-flex items-center gap-1 rounded-md bg-(--tint) px-2 py-1 text-xs font-medium text-(--accent); }
+  .danger { @apply text-rose-600 dark:text-rose-400; }
+  .warning { @apply rounded-lg bg-amber-50 p-3 text-[13px] text-amber-800 dark:bg-amber-950/50 dark:text-amber-300; }
+}

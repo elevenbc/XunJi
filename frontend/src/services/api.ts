@@ -1,6 +1,13 @@
 import axios from 'axios'
 import type {
   BackendRuntimeSettings,
+  CityKnowledgeGraphData,
+  GuideImportRequest,
+  GuideImportResponse,
+  KnowledgeCityDetail,
+  KnowledgeCitySummary,
+  KnowledgeFilters,
+  PlanRevisionSummary,
   RuntimeSettings,
   TripFormData,
   TripHistoryItem,
@@ -9,6 +16,7 @@ import type {
   TripTaskEvent,
 } from '@/types'
 import { i18n } from '@/i18n'
+import { readLocal, writeLocal, runtimeOrigin, notifySettingsChange } from '@/platform/runtime'
 
 const ENV_API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? ''
 const ENV_AMAP_WEB_JS_KEY = import.meta.env.VITE_AMAP_WEB_JS_KEY ?? ''
@@ -39,12 +47,7 @@ const normalizeText = (value: unknown): string => String(value ?? '').trim()
 const resolveDefaultApiBaseUrl = (): string => {
   const fromEnv = normalizeBaseUrl(ENV_API_BASE_URL)
   if (fromEnv) return fromEnv
-  // 同源部署（Docker / 云端）：API 与前端在同一 origin 下
-  if (typeof window !== 'undefined' && window.location) {
-    return normalizeBaseUrl(window.location.origin) || ''
-  }
-  // 仅本地开发 fallback
-  return 'http://localhost:8000'
+  return normalizeBaseUrl(runtimeOrigin()) || 'http://localhost:8000'
 }
 
 const DEFAULT_API_BASE_URL = resolveDefaultApiBaseUrl()
@@ -58,7 +61,8 @@ interface SubmitTripPlanResponse {
   message: string
 }
 
-interface GenerateTripPlanOptions {
+export interface GenerateTripPlanOptions {
+  signal?: AbortSignal
   onTaskCreated?: (task: SubmitTripPlanResponse) => void
   onTaskEvent?: (event: TripTaskEvent) => void
 }
@@ -74,47 +78,34 @@ interface TripHistoryResponse {
 }
 
 export const getRuntimeApiBaseUrl = (): string => {
-  if (typeof window === 'undefined') {
-    return DEFAULT_API_BASE_URL
-  }
-  const saved = normalizeBaseUrl(window.localStorage.getItem(RUNTIME_API_BASE_STORAGE_KEY))
+  const saved = normalizeBaseUrl(readLocal(RUNTIME_API_BASE_STORAGE_KEY))
   return saved || DEFAULT_API_BASE_URL
 }
 
 export const setRuntimeApiBaseUrl = (value: string): string => {
   const normalized = normalizeBaseUrl(value) || DEFAULT_API_BASE_URL
-  if (typeof window !== 'undefined') {
-    window.localStorage.setItem(RUNTIME_API_BASE_STORAGE_KEY, normalized)
-  }
+  writeLocal(RUNTIME_API_BASE_STORAGE_KEY, normalized)
   return normalized
 }
 
 export const getRuntimeMapJsKey = (): string => {
-  if (typeof window === 'undefined') {
-    return DEFAULT_AMAP_WEB_JS_KEY
-  }
-  const saved = normalizeText(window.localStorage.getItem(RUNTIME_AMAP_WEB_JS_KEY_STORAGE_KEY))
+  const saved = normalizeText(readLocal(RUNTIME_AMAP_WEB_JS_KEY_STORAGE_KEY))
   return saved || DEFAULT_AMAP_WEB_JS_KEY
 }
 
 export const setRuntimeMapJsKey = (value: string): string => {
   const normalized = normalizeText(value)
-  if (typeof window !== 'undefined') {
-    window.localStorage.setItem(RUNTIME_AMAP_WEB_JS_KEY_STORAGE_KEY, normalized)
-  }
+  writeLocal(RUNTIME_AMAP_WEB_JS_KEY_STORAGE_KEY, normalized)
   return normalized
 }
 
 export const getRuntimeGoogleMapsApiKey = (): string => {
-  if (typeof window === 'undefined') return ''
-  return normalizeText(window.localStorage.getItem(RUNTIME_GOOGLE_MAPS_API_KEY_STORAGE_KEY))
+  return normalizeText(readLocal(RUNTIME_GOOGLE_MAPS_API_KEY_STORAGE_KEY))
 }
 
 export const setRuntimeGoogleMapsApiKey = (value: string): string => {
   const normalized = normalizeText(value)
-  if (typeof window !== 'undefined') {
-    window.localStorage.setItem(RUNTIME_GOOGLE_MAPS_API_KEY_STORAGE_KEY, normalized)
-  }
+  writeLocal(RUNTIME_GOOGLE_MAPS_API_KEY_STORAGE_KEY, normalized)
   return normalized
 }
 
@@ -124,15 +115,10 @@ const getWsBaseUrl = (): string => getRuntimeApiBaseUrl().replace(/^http/i, 'ws'
 const USER_ID_STORAGE_KEY = 'tripstar.user_id'
 
 export const getOrCreateUserId = (): string => {
-  if (typeof window === 'undefined') return ''
-  let uid = window.localStorage.getItem(USER_ID_STORAGE_KEY)
+  let uid = readLocal(USER_ID_STORAGE_KEY)
   if (!uid) {
-    const cryptoObj = window.crypto as Crypto | undefined
-    uid =
-      cryptoObj && typeof cryptoObj.randomUUID === 'function'
-        ? cryptoObj.randomUUID()
-        : `${Date.now()}-${Math.random().toString(36).slice(2)}`
-    window.localStorage.setItem(USER_ID_STORAGE_KEY, uid)
+    uid = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
+    writeLocal(USER_ID_STORAGE_KEY, uid)
   }
   return uid
 }
@@ -161,8 +147,7 @@ const normalizeBackendRuntimeSettings = (
 })
 
 const emitRuntimeSettingsUpdated = () => {
-  if (typeof window === 'undefined') return
-  window.dispatchEvent(new CustomEvent(RUNTIME_SETTINGS_UPDATED_EVENT))
+  notifySettingsChange(RUNTIME_SETTINGS_UPDATED_EVENT)
 }
 
 const apiClient = axios.create({
@@ -175,7 +160,7 @@ const apiClient = axios.create({
 // 请求拦截器
 apiClient.interceptors.request.use(
   (config) => {
-    config.baseURL = getRuntimeApiBaseUrl()
+    config.baseURL ??= getRuntimeApiBaseUrl()
     if (import.meta.env.DEV) {
       console.log('发送请求:', config.method?.toUpperCase(), config.url)
     }
@@ -201,35 +186,35 @@ apiClient.interceptors.response.use(
   }
 )
 
-export async function getBackendRuntimeSettings(): Promise<BackendRuntimeSettings> {
+export async function getBackendRuntimeSettings(baseURL?: string): Promise<BackendRuntimeSettings> {
   try {
-    const response = await apiClient.get<RuntimeSettingsApiResponse>('/api/settings')
+    const response = await apiClient.get<RuntimeSettingsApiResponse>('/api/settings', { baseURL, timeout: 15000 })
     return normalizeBackendRuntimeSettings(response.data?.data)
   } catch (error: any) {
-    console.error('读取运行时配置失败:', error)
     throw new Error(error.response?.data?.detail || error.message || '读取配置失败')
   }
 }
 
 export async function updateBackendRuntimeSettings(
-  updates: Partial<BackendRuntimeSettings>
+  updates: Partial<BackendRuntimeSettings>,
+  baseURL?: string
 ): Promise<BackendRuntimeSettings> {
   try {
-    const response = await apiClient.put<RuntimeSettingsApiResponse>('/api/settings', updates)
+    const response = await apiClient.put<RuntimeSettingsApiResponse>('/api/settings', updates, { baseURL, timeout: 15000 })
     return normalizeBackendRuntimeSettings(response.data?.data)
   } catch (error: any) {
-    console.error('保存运行时配置失败:', error)
     throw new Error(error.response?.data?.detail || error.message || '保存配置失败')
   }
 }
 
-export async function getRuntimeSettings(): Promise<RuntimeSettings> {
-  const backend = await getBackendRuntimeSettings()
-  const apiBaseUrl = getRuntimeApiBaseUrl()
-  const mapJsKey = getRuntimeMapJsKey() || backend.vite_amap_web_js_key
+export async function getRuntimeSettings(baseURL?: string): Promise<RuntimeSettings> {
+  const apiBaseUrl = normalizeBaseUrl(baseURL) || getRuntimeApiBaseUrl()
+  const backend = await getBackendRuntimeSettings(apiBaseUrl)
+  const current = apiBaseUrl === getRuntimeApiBaseUrl()
+  const mapJsKey = (current && getRuntimeMapJsKey()) || backend.vite_amap_web_js_key
 
   // 同步 Google Maps API Key 到 localStorage 供前端地图组件读取
-  if (backend.google_maps_api_key) {
+  if (current && backend.google_maps_api_key) {
     setRuntimeGoogleMapsApiKey(backend.google_maps_api_key)
   }
 
@@ -253,16 +238,7 @@ export async function saveRuntimeSettings(settings: RuntimeSettings): Promise<Ru
     openai_base_url: settings.openai_base_url,
     openai_model: settings.openai_model,
   }
-  setRuntimeApiBaseUrl(targetApiBaseUrl)
-
-  let backend: BackendRuntimeSettings
-  try {
-    backend = await updateBackendRuntimeSettings(updates)
-  } catch (error) {
-    setRuntimeApiBaseUrl(previousApiBaseUrl)
-    throw error
-  }
-
+  const backend = await updateBackendRuntimeSettings(updates, targetApiBaseUrl)
   const apiBaseUrl = setRuntimeApiBaseUrl(targetApiBaseUrl)
   const mapJsKey = setRuntimeMapJsKey(settings.vite_amap_web_js_key || backend.vite_amap_web_js_key)
   setRuntimeGoogleMapsApiKey(settings.google_maps_api_key || backend.google_maps_api_key)
@@ -285,7 +261,6 @@ export async function submitTripPlan(formData: TripFormData): Promise<SubmitTrip
     const response = await apiClient.post('/api/trip/plan', payload)
     return response.data
   } catch (error: any) {
-    console.error('提交旅行计划失败:', error)
     throw new Error(error.response?.data?.detail || error.message || t('api.submitTripPlanFailed'))
   }
 }
@@ -295,7 +270,7 @@ export async function submitTripPlan(formData: TripFormData): Promise<SubmitTrip
  */
 export async function pollTaskStatus(taskId: string): Promise<any> {
   try {
-    const response = await apiClient.get(`/api/trip/status/${taskId}`)
+    const response = await apiClient.get(`/api/trip/status/${encodeURIComponent(taskId)}`, { timeout: 15000 })
     return response.data
   } catch (error: any) {
     console.error('查询任务状态失败:', error)
@@ -318,92 +293,93 @@ export async function getTripHistory(limit = 8): Promise<TripHistoryItem[]> {
 const resolveTaskWsUrl = (wsUrl: string): string =>
   wsUrl.startsWith('ws://') || wsUrl.startsWith('wss://') ? wsUrl : `${getWsBaseUrl()}${wsUrl}`
 
-function subscribeTripTask(
-  wsUrl: string,
+// Only transport errors should switch channels. A failed task is terminal.
+class StreamDisconnected extends Error {}
+
+function streamTask(
+  connect: () => EventSource | WebSocket,
   options?: GenerateTripPlanOptions
 ): Promise<TripPlanResponse> {
   return new Promise((resolve, reject) => {
-    let settled = false
-    const socket = new WebSocket(wsUrl)
+    const signal = options?.signal
+    if (signal?.aborted) return reject(signal.reason)
+    let stream: EventSource | WebSocket
+    try { stream = connect() } catch { return reject(new StreamDisconnected()) }
 
-    const safeResolve = (value: TripPlanResponse) => {
-      if (settled) return
-      settled = true
-      socket.close()
-      resolve(value)
+    let closed = false
+    const disconnect = () => finish(new StreamDisconnected())
+    const abort = () => finish(signal?.reason ?? new Error('已停止跟踪'))
+    // Proxies may accept a connection but buffer the initial task snapshot.
+    const timer = setTimeout(disconnect, 15000)
+    function finish(error?: unknown, result?: TripPlanResponse) {
+      if (closed) return
+      closed = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', abort)
+      stream.close()
+      if (result) resolve(result)
+      else reject(error)
     }
 
-    const safeReject = (error: unknown) => {
-      if (settled) return
-      settled = true
-      socket.close()
-      reject(error)
-    }
-
-    socket.onmessage = (ev) => {
-      try {
-        const event = JSON.parse(ev.data) as TripTaskEvent
-        options?.onTaskEvent?.(event)
-
-        if (event.status === 'completed') {
-          if (!event.result) {
-            safeReject(new Error(t('api.generateTripPlanFailed')))
-            return
-          }
-          safeResolve(event.result)
-          return
-        }
-
-        if (event.status === 'failed') {
-          safeReject(new Error(event.error || event.message || t('api.generateTripPlanFailed')))
-        }
-      } catch (err) {
-        safeReject(err)
-      }
-    }
-
-    socket.onerror = () => {
-      safeReject(new Error(t('api.generateTripPlanFailed')))
-    }
-
-    socket.onclose = () => {
-      if (!settled) {
-        safeReject(new Error(t('api.generateTripPlanFailed')))
-      }
+    signal?.addEventListener('abort', abort, { once: true })
+    stream.onerror = disconnect
+    if ('onclose' in stream) stream.onclose = disconnect
+    stream.onmessage = (message: MessageEvent) => {
+      if (closed) return
+      let event: TripTaskEvent
+      try { event = JSON.parse(message.data) } catch { return disconnect() }
+      if (!event?.status) return disconnect()
+      clearTimeout(timer)
+      try { options?.onTaskEvent?.(event) } catch (error) { return finish(error) }
+      if (event.status === 'completed' && event.result) finish(undefined, event.result)
+      else if (event.status === 'failed') finish(new Error(event.error || event.message || t('api.generateTripPlanFailed')))
+      else if (event.status !== 'processing') disconnect()
     }
   })
 }
 
-/**
- * 生成旅行计划
- */
-export async function generateTripPlan(
-  formData: TripFormData,
-  options?: GenerateTripPlanOptions
-): Promise<TripPlanResponse> {
-  const task = await submitTripPlan(formData)
-  options?.onTaskCreated?.(task)
-  return subscribeTripTask(resolveTaskWsUrl(task.ws_url), options)
+export function subscribeTripTaskSSE(taskId: string, options?: GenerateTripPlanOptions) {
+  return streamTask(() => new EventSource(
+    `${getRuntimeApiBaseUrl()}/api/trip/stream/${encodeURIComponent(taskId)}`
+  ), options)
 }
 
-/**
- * 重新挂接一个已提交的任务。
- * 页面刷新、WebSocket 断线或代理空闲超时后，后端任务可能仍在继续执行。
- */
-export async function resumeTripPlan(
-  taskId: string,
-  options?: GenerateTripPlanOptions
-): Promise<TripPlanResponse> {
-  const status = await pollTaskStatus(taskId)
-
-  if (status?.status === 'completed' && status.result) {
-    return status.result as TripPlanResponse
-  }
-  if (status?.status === 'failed') {
-    throw new Error(status.error || t('api.generateTripPlanFailed'))
+async function trackTask(taskId: string, options?: GenerateTripPlanOptions, wsUrl?: string) {
+  const path = wsUrl || `/api/trip/ws/${encodeURIComponent(taskId)}`
+  for (const subscribe of [
+    () => subscribeTripTaskSSE(taskId, options),
+    () => streamTask(() => new WebSocket(resolveTaskWsUrl(path)), options),
+  ]) {
+    try { return await subscribe() }
+    catch (error) { if (!(error instanceof StreamDisconnected)) throw error }
   }
 
-  return subscribeTripTask(resolveTaskWsUrl(`/api/trip/ws/${taskId}`), options)
+  // Reuse the same task ID. Never resubmit a paid request on transport errors.
+  for (;;) {
+    options?.signal?.throwIfAborted()
+    const status = await pollTaskStatus(taskId)
+    options?.signal?.throwIfAborted()
+    const done = status.status !== 'processing'
+    options?.onTaskEvent?.({
+      ...status,
+      stage: status.stage || (done ? status.status : 'submitted'),
+      progress: status.progress ?? (done ? 100 : 0),
+      message: status.message || status.progress_text || status.error || (done ? '规划完成' : '正在处理'),
+    })
+    if (status.status === 'completed' && status.result) return status.result as TripPlanResponse
+    if (done) throw new Error(status.error || t('api.generateTripPlanFailed'))
+    await new Promise(resolve => setTimeout(resolve, 2500))
+  }
+}
+
+export async function generateTripPlan(formData: TripFormData, options?: GenerateTripPlanOptions) {
+  const task = await submitTripPlan(formData)
+  options?.onTaskCreated?.(task)
+  return trackTask(task.task_id, options, task.ws_url)
+}
+
+export function resumeTripPlan(taskId: string, options?: GenerateTripPlanOptions) {
+  return trackTask(taskId, options)
 }
 
 const tripEditError = (error: any): Error => {
@@ -438,18 +414,7 @@ export async function replanTripDay(
     })
     task = response.data
   } catch (error) { throw tripEditError(error) }
-  try {
-    return await subscribeTripTask(resolveTaskWsUrl(task.ws_url), { onTaskEvent: onProgress })
-  } catch {
-    // WebSocket 不可用时继续跟踪同一任务，不重复提交付费生成。
-    for (let attempt = 0; attempt < 240; attempt += 1) {
-      const status = await pollTaskStatus(task.task_id)
-      if (status.status === 'completed' && status.result) return status.result
-      if (status.status === 'failed') throw new Error(status.error || '重规划失败，原行程已保留。')
-      await new Promise(resolve => setTimeout(resolve, 3000))
-    }
-    throw new Error('任务仍在处理中，原行程已保留，请稍后重试。')
-  }
+  return trackTask(task.task_id, { onTaskEvent: onProgress }, task.ws_url)
 }
 
 /**
@@ -477,6 +442,7 @@ export interface UserMemoryItem {
 
 export async function listUserMemory(userId: string): Promise<UserMemoryItem[]> {
   const response = await apiClient.get('/api/memory/list', { params: { user_id: userId } })
+  if (response.data?.code >= 400) throw new Error(response.data.msg)
   return response.data?.data ?? []
 }
 
@@ -497,6 +463,47 @@ export async function deleteMemoryItem(userId: string, memoryId: string) {
     params: { user_id: userId, memory_id: memoryId },
   })
   return response.data
+}
+
+const planPath = (id: string) => `/api/trip/plans/${encodeURIComponent(id)}`
+const cityPath = (city: string) => `/api/knowledge/cities/${encodeURIComponent(city)}`
+
+export async function optimizeTripRoute(planId: string, plan: TripPlan, revision: number) {
+  try {
+    return (await apiClient.post<TripPlanResponse>(`${planPath(planId)}/optimize-route`, {
+      plan, expected_revision: revision,
+    })).data
+  } catch (error) { throw tripEditError(error) }
+}
+
+export async function listPlanRevisions(planId: string) {
+  return (await apiClient.get<{ items: PlanRevisionSummary[] }>(`${planPath(planId)}/revisions`)).data.items
+}
+
+export async function getPlanRevision(planId: string, revision: number) {
+  return (await apiClient.get<TripPlanResponse>(`${planPath(planId)}/revisions/${revision}`)).data
+}
+
+export async function importKnowledgeGuide(payload: GuideImportRequest) {
+  return (await apiClient.post<GuideImportResponse>('/api/knowledge/import', payload)).data
+}
+
+export async function listKnowledgeCities() {
+  return (await apiClient.get<{ items: KnowledgeCitySummary[] }>('/api/knowledge/cities')).data.items
+}
+
+export async function getKnowledgeCityDetail(city: string, filters?: KnowledgeFilters) {
+  return (await apiClient.get<KnowledgeCityDetail>(cityPath(city), { params: filters })).data
+}
+
+export async function getKnowledgeCityGraph(city: string) {
+  return (await apiClient.get<CityKnowledgeGraphData>(`${cityPath(city)}/graph`)).data
+}
+
+export async function deleteKnowledgePoi(poiKey: string) {
+  return (await apiClient.delete<{ success: boolean; deleted: string }>(
+    `/api/knowledge/pois/${encodeURIComponent(poiKey)}`
+  )).data
 }
 
 export default apiClient

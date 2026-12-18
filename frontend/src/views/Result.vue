@@ -590,6 +590,8 @@
 
 <script setup lang="ts">
 import { computed, ref, onMounted, onUnmounted, nextTick, watch } from 'vue'
+import resetCss from 'ant-design-vue/dist/reset.css?inline'
+import legacyCss from '@/styles/global.css?inline'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { message } from 'ant-design-vue'
@@ -617,6 +619,12 @@ import {
   saveTripPlan,
   RUNTIME_SETTINGS_UPDATED_EVENT,
 } from '@/services/api'
+
+// A lazy CSS import would stay active after navigating back to the workbench.
+const legacyStyle = document.createElement('style')
+legacyStyle.textContent = resetCss + '\n' + legacyCss
+document.head.prepend(legacyStyle)
+onUnmounted(() => legacyStyle.remove())
 
 const router = useRouter()
 const route = useRoute()
