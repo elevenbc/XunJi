@@ -1,352 +1,149 @@
-<div align="center" style="display: flex; justify-content: center; align-items: center; gap: 2px;">
-  <img width="400" alt="brand" src="https://github.com/user-attachments/assets/50c490da-9042-4661-bf8f-f7fd8084a506" />
-</div>
-<p align="center">
-  <img src="https://img.shields.io/badge/license-GPL--2.0-orange">
-  <img src="https://img.shields.io/badge/version-v2.1.0-green">
-  <img src="https://img.shields.io/badge/Docker-Build-blue?logo=docker">
-  <img src="https://img.shields.io/badge/python-3.10+-blue.svg">
-  <img src="https://img.shields.io/badge/vue-3.x-brightgreen.svg">
-  <img src="https://img.shields.io/badge/FastAPI-0.100+-teal.svg">
-</p>
+# 寻迹 (XunJi) — 知识图谱驱动的可核验国内 AI 旅行工作台
 
-<div align="center">
+寻迹把国内多城旅行的攻略、地图和行程编辑放在一个工作台里。输入城市、停留天数和偏好，生成行程后，可以逐站查看来源、检查开放时间和通勤、锁定必去景点，再让 AI 提出调整建议。
 
-[🇨🇳 中文](README.md) | [🇺🇸 English](README_en.md) | [🇯🇵 日本語](README_ja.md)
+例如，杭州两日游把西湖和西溪的景点交错排在两天里。寻迹先尝试在同城日期间交换景点，再优化每天的顺序，最后用高德核验实际通勤。若某天已有锁定景点，该天不会参与跨日交换。
 
+## 从攻略到可执行行程
 
-# 旅途星辰 - AI 旅行智能体
-**基于 HelloAgents 框架打造的多智能体协作文旅规划平台**
-</div>
-
-
-
-> [!IMPORTANT]
-> 
-> 本地部署可直接体验项目，完整体验项目功能需配置好相关的key，探索丰富功能， 
-> 其中包括：旅行计划、景点地图概览、预算明细、每日行程：行程描述、交通方式、住宿推荐、景点安排（地址、游览时长、景点描述、预约提醒）、餐饮安排、天气信息、知识图谱可视化、沉浸式伴游 AI 问答......
-
-## 项目简介
-
-**旅途星辰 (TripStar)** 是一个创新的 AI 文旅智能体应用，基于 HelloAgents 框架打造的多智能体协作文旅规划平台，旨在解决用户在规划旅行时面临的"信息过载"和"决策疲劳"问题。
-
-有别于传统的旅游攻略网站，本项目采用了基于 **大语言模型 (LLM)** 和 **多智能体 (Multi-Agent)** 协作架构的创新模式。它能像一位经验丰富的人类旅行管家一样，全面考虑用户的个性化需求（偏好设置：交通方式、住宿风格、旅行兴趣、特殊需求等），自动搜索旅行信息、查询当地天气、精选酒店并规划最优景点路线，以**快速完成旅游攻略**。
-
-### 核心亮点
-
-* **小红书深度集成**: 景点推荐与攻略数据直接来源于小红书真实用户游记，通过 LLM 智能提纯，获取最真实的避坑指南与打卡建议。景点图片也通过小红书实时搜索获取，确保展示的是网友最新实拍的真实风景照。
-* **景点预约提醒**: 智能识别小红书游记中提及的需要提前预约的景点（如故宫、陕西历史博物馆等），在行程卡片中醒目标注预约提示与预约渠道信息，防止白跑一趟。
-* **多语言与国际化支持**: 深度集成 Vue I18n，同时在 LLM 提示词层及知识图谱底层实现语言自适应适配。系统界面及 AI 问答全程支持多语言（中/英/日）无缝切换，连同生成的旅行规划数据会自动翻译为目标语言，为全球旅行者打造无障碍的行程规划体验。
-* **双地图引擎高定互动展现**: 深度集成并支持 **Google Maps** 与 **高德地图 (AMap)** 双引擎的无缝切换与自动回退。国外使用 Google Maps，国内回退高德。动态绘制"起点-景点-终点"的真实经纬度打卡路线，提供高级定制底图配色，一眼预览景点位置方便安排行程。
-* **精准预算明细面板**: 智能汇总门票、餐饮、住宿与交通等多维度花销账单，提供直观的财务面板报表，让出行预算尽在掌握。
-* **多智能体协作协同**: 采用分工明确的多个 Agent（如天气预报员、酒店推荐专家），通过工作流 (Workflow) 协同完成复杂的旅行规划任务。
-* **知识图谱可视化**: 将生成的行程数据实时转换为节点关系图，直观展示"城市-天数-行程节点-预算"的空间结构。
-* **沉浸式伴游 AI 问答**: 在生成报告后，提供悬浮式 AI 问答窗口（左下角），AI 拥有完整行程的上下文记忆，用户可随时针对行程细节（如票价、适宜性）进行追问。
-* **多城市行程规划**: 支持在一次旅行中规划多个城市，动态添加城市并设置停留天数，系统自动计算总行程天数。城际移动日智能标注交通建议，预算面板独立统计城际交通费用，天气面板按城市分别展示，知识图谱以多城市拓扑呈现完整路线。
-* **用户偏好记忆模块**: 内置分权重的用户专属旅行偏好记忆库，支持遗忘机制与 TOP-K 召回。开启后会在行程生成成功后自动提取稳定偏好并打分入库，下次规划时将高权重偏好注入 Agent Prompt，让推荐持续贴合用户习惯。
-* **奢华暗黑玻璃拟物风**: 全新设计的暗黑系玻璃拟物化 (Dark Luxury Glassmorphism) 界面，提供极具沉浸感的高级视觉体验。
----
-> 举个例子要去中国——西安玩耍，只需要填写地点、日期、偏好设置，即可等待行程规划的结果，一眼预览如何安排旅游景点
-<img width="1606" height="740" alt="image" src="https://github.com/user-attachments/assets/699fa242-b959-460d-9442-90be0b19db22" />
-
-
-
-## 系统架构
-
-本项目采用标准的前后端分离架构，分为前端 Vue 交互层、后端 FastAPI 服务层和 LLM/Agents 的智能推理层。
+- **攻略知识库**支持导入自己的攻略。小红书采集可选，知识库可复用景点、来源、推荐时长、预约提示和顺路关系。
+- **图谱检索**结合偏好、自由文本、天气和景点关系筛选候选。雨天会提高博物馆等室内地点的优先级。
+- **路线与可行性**分开计算。先减少折返，再根据高德 POI、交通耗时和开放时段检查闭馆、长途转场与游览时间不足。票价为估算，缺少来源或开放信息时需另行确认。
+- **分栏工作台**让每日行程与地图联动，支持查看图谱、调整草稿、撤销和重做。Copilot 展示改动明细、预算和距离变化，用户决定是否应用并保存版本。
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    
-    participant Client as Frontend (User)
-    participant Route as api/routes/trip.py
-    participant Planner as trip_planner_agent.py
-    participant XHS as xhs_service.py
-    participant Maps as map_dispatcher.py
-    participant LLM as llm_service.py
-    participant POI as api/routes/poi.py
-    participant KG as knowledge_graph_service.py
-
-    Client->>Route: POST /api/trip/plan (城市,天数,偏好)
-    Route-->>Client: 返回 task_id & ws_url
-    Route->>Planner: 启动异步任务 _run_trip_planning(request)
-    Client->>Route: WebSocket 订阅 /ws/{task_id}
-    Note right of Route: 通过 WebSocket 实时推送任务 processing/progress 状态
-    
-    rect rgb(240, 248, 255)
-        Note over Planner, LLM: 并发阶段 (asyncio.gather 优化) 
-        
-        par [1/3] 景点搜索：小红书原生接口提纯
-            Planner->>XHS: search_xhs_attractions(city, keywords, lang)
-            XHS->>XHS: XhsNativeClient 原生签名直连 / SSR 备用爬取
-            XHS->>LLM: 抛入游记杂文，Prompt 要求提纯出景点JSON数组
-            LLM-->>XHS: [{"name": "故宫", "duration": 120, ...}]
-            
-            loop 为每个提纯出的景点补齐坐标
-                XHS->>Maps: geocode_unified(name, city)
-                Note right of Maps: Google 地理编码优先，失败降级高德 REST
-                Maps-->>XHS: 经纬度 {longitude, latitude}
-            end
-            XHS-->>Planner: 拼接整理好的小红书景点候选文本
-            
-        and [2/3] 天气搜索：智能体调用 Tool
-            Planner->>Planner: weather_agent.run()
-            Planner->>Maps: 代理调用 Google/AMap MCP Weather Tool
-            Maps-->>Planner: 返回未来天气数据
-            Note right of Planner: Google API若失败，自动回退请求高德天气REST接口
-            
-        and [3/3] 酒店搜索：智能体调用 Tool
-            Planner->>Planner: hotel_agent.run()
-            Planner->>Maps: 代理调用 Google/AMap MCP POI Text Search
-            Maps-->>Planner: 返回酒店列表
-        end
-    end
-    
-    rect rgb(255, 240, 245)
-        Note over Planner, LLM: 串行聚合阶段：最终规划融合
-        Planner->>LLM: 拼接景点、天气、酒店上下文进入终极 Planner Prompt
-        LLM-->>Planner: 【高危操作】返回包含行程、预算等复杂嵌套的 JSON 字符串
-        
-        Planner->>Planner: _parse_response() 容错解析
-        Note right of Planner: 1. 清理杂乱字符<br>2. 修复未转义引号<br>3. 截断修复(补齐括号)<br>4. 暴力提取<br>5. 若均失败再求助 LLM 修补
-    end
-
-    Planner->>KG: build_knowledge_graph(trip_plan, lang)
-    Note right of KG: 提取城市、日程、景点、预算、建议的节点与关联边，并按多语言翻译标签
-    KG-->>Planner: graph_data (nodes, edges, categories)
-
-    Planner-->>Route: 返回完整 TripPlanResponse 结构
-    Route->>Route: _update_task_state(status="completed")持久化至磁盘
-    Route-->>Client: WebSocket 推送成功结果 (含 plan JSON 及 graph 拓扑)
-    
-    rect rgb(240, 255, 240)
-        Note over Client, XHS: 异步前端懒加载：景点图片搜图
-        Client->>POI: GET /api/poi/photo?name=xxx
-        POI->>XHS: get_photo_from_xhs(keyword)
-        XHS->>XHS: 原生搜索 "xxx 风景" 获取首个有效笔记的第一张图 URL
-        XHS-->>POI: photo_url
-        POI-->>Client: 图片加载成功
-    end
+flowchart TD
+  X["① 搜索缓存 / 可选小红书采集"] --> K["② SQLite 城市知识库"]
+  I["用户导入攻略"] --> K
+  K -->|无本地候选| A["③ 高德 POI 回退"]
+  K --> G["NetworkX MultiGraph 城市图"]
+  G --> R["GraphRAG 排序与邻居扩展"]
+  W["高德天气"] --> R
+  W --> P["原生异步规划器 · OpenAI / Anthropic"]
+  H["高德酒店检索"] --> P
+  K --> P
+  A --> P
+  R --> P
+  P --> J["JSON 修复、结构校验、来源回填"]
+  J --> O["同城跨日聚类 + 开放路径 DP / 2-opt"]
+  O --> V["高德核验 · 通勤与开放时间"]
+  V --> B["FastAPI / SQLite 行程与版本"]
+  B <--> UI["Vue 3 / Pinia / Tailwind CSS v4 分栏工作台"]
+  UI --> C["Copilot 受控动作"]
+  C --> D["Diff 预览"]
+  D -->|确认后更新草稿| UI
 ```
 
----
+采集与图谱检索由 [规划管线](backend/app/planner/pipeline.py) 编排。[路线优化器](backend/app/planner/route_optimizer.py) 使用坐标计算距离，[行程接口](backend/app/api/routes/trip.py) 再调用 [可行性检查](backend/app/services/domestic_trip_service.py)。前端使用高德 JS API 2.0、ECharts 和 Lucide。更多设计取舍见 [项目架构与面试手册](寻迹_XunJi_项目架构与面试手册.md)。
 
-## 核心功能与工作流
+## 快速开始
 
-### 1. 异步轮询任务系统 (解决网关超时)
+本地开发使用 Python 3.11 和 Node.js 20（建议 20.19+）。以下 PowerShell 命令从仓库根目录执行。已有配置文件时保留原文件。
 
-针对 LLM 生成超长文本易导致 504 Gateway Timeout 的痛点，重构了后端的任务调度机制。
-
-* **`POST /api/trip/plan`**: 立即返回 `task_id`，将长达数分钟的推理任务推入后台 `asyncio.create_task`。
-* **`GET /api/trip/status/{task_id}`**: 前端每 3 秒发起一次轻量请求，实时获取当前处理进度（如"🔍 正在搜索景点..."），直至状态变为 `completed`。
-
-### 2. 多智能体架构 (Agentic Workflow)
-
-主控 Agent 接收到用户自然语言指令后，基于 React 模式拆解任务：
-
-1. **小红书景点提取**: 搜索城市旅游攻略帖，通过 SSR 页面抓取获取帖子正文内容，再由 LLM 从长文游记中提纯出景点名称、真实评价、游玩时长以及是否需要提前预约等结构化信息，最后通过高德 POI 搜索接口补齐精准经纬度坐标。
-2. **天气与酒店**: 天气管家查询目标日期的气候状况；酒店专员根据预算寻找合适落脚点。
-3. **路线编排**: 主控 Agent 收集三方数据，进行统筹优化，计算两两景点间的距离和最优游玩顺序，避免行程折返跑。
-4. **景点搜图 (前端驱动)**: 行程生成完毕后，前端根据每个景点名称独立调用 `/api/poi/photo` 接口，后端以景点名搜索小红书最新发布的帖子，通过 SSR 抓取帖子首张图片直链，确保展示的是真实的风景实拍照。
-5. **结果聚合**: 最终输出包含预算明细、逐日行程、预约提醒、防坑指南等详细参数的结构化 JSON。
-
-### 3. 数据驱动的动态组件渲染
-
-前端不再是写死的静态展示，而是通过响应式变量读取 JSON 数据：
-
-* **高德地图 JS API 2.0 组件**: 动态读取 POI 经纬度，绘制连线与标记。
-* **ECharts 知识图谱组件**: 将树状的旅行层级转化为关系网络（图数据库雏形）。
-
----
-
-## 国内行程编辑与检查
-
-本轮新增功能以国内目的地为范围，开放时间和交通耗时使用高德 Web 服务 Key，不新增海外核验能力。
-
-- **编辑与保存**：在结果页进入编辑模式，可拖动或使用 Up/Down 调整景点顺序、删除景点、锁定景点、单独替换景点。保存后更新后端历史行程及关系图谱；取消编辑可恢复本次编辑前的内容。版本冲突会提示重新打开最新行程，避免覆盖其他页面的保存。
-- **单日重规划**：在每日行程中填写调整要求，仅重新选择当天未锁定的景点；锁定景点的内容和位置由后端保留，其他日期、酒店、餐饮和城际安排保留。重规划先展示草稿，点击顶部“保存修改”后写入原计划。失败时保留原行程。
-- **只提示的可执行性检查**：新生成的行程自动查询；历史行程可点击“检查当天安排”。可以提示闭馆日、预计到达时不在开放时段、游览时间不足、路程较长等情况，不自动删除景点或修改顺序。首个景点预计到达时间默认 09:00，可在编辑模式修改。
-- **来源和可信度**：景点卡片展示高德开放时间原文、查询时间和地图链接，以及能在实际采集原文中匹配到景点名的小红书参考链接；模型生成的链接不作为出处。门票默认标为估算，手动修改后标为用户填写，均不表示已核实的实时售价。旧行程缺少出处时显示待核实。
-
-开放时间通过高德 POI 2.0 的 `show_fields=business` 查询，使用 `business.opentime_week` / `business.opentime_today`（实际返回受 Key 权限和地点数据覆盖影响）。今日时间只用于查询当日。简单的每周时段支持程序检查，季节、节假日、停止入场等复杂描述保留原文并提示待核实；不能将常规时间当作节假日开放保证。POI 匹配同时考虑名称、行政区和坐标。
-
-交通耗时按明确的步行、自驾或公共交通模式查询；混合模式或查询失败时标为未知，不用零分钟补齐后续到达时间。估算从首个景点开始，未计入用餐、排队及休息。门票、住宿、餐饮及交通预算仍为估算；编辑重算会保留独立的城际交通费用。
-
-新增接口：
-
-| 接口 | 用途 |
-| --- | --- |
-| `POST /api/trip/plans/{plan_id}/check-day` | 检查草稿中指定日期，返回提示，不写入原计划 |
-| `POST /api/trip/plans/{plan_id}/replan-day` | 返回异步任务 ID，沿用状态查询和 WebSocket 获取重规划草稿 |
-| `PUT /api/trip/plans/{plan_id}` | 携带 `plan` 和 `expected_revision` 保存；版本冲突返回 409 |
-
-后端回归测试不调用地图或付费模型，可在 `backend` 目录执行：
+### 本地后端
 
 ```powershell
-.\.venv\Scripts\python.exe -X utf8 -m unittest discover -s tests -v
-```
-
-## 快速部署与运行指北
-
-### 环境准备
-
-* Python 3.10+
-* Node.js 18+
-* 大模型 API Key（推荐使用兼容 OpenAI 格式的服务商，如豆包）
-* 高德地图两种 Key：Web 服务 Key（后端 REST 服务）与 Web端(JS API) Key（前端地图渲染）。AMap JS API 2.0 的安全密钥 JSCode 仍然必须填写，但填写到 `.env` / Docker 根目录 `.env` 的 `VITE_AMAP_SECURITY_JS_CODE`，构建或启动前端开发服务时会自动替换 `index.html` 里的占位符，不要把真实密钥直接手写进 `index.html`。（[高德 API](https://lbs.amap.com/)）
-* [Google Maps API Key](https://developers.google.com/maps/apis-by-platform)（若要使用 Google 地图引擎，必须在 Google Cloud 控制台中开通：**Geocoding API, Places API (New), Directions API, Maps JavaScript API, Weather API**，需要绑卡）
-* 小红书Cookie（[小红书](https://www.xiaohongshu.com/) 网页端登录后从浏览器开发者工具复制）
-* 安装 `uv` 包管理器
-
-### Docker / Compose 配置约定
-
-推荐通过 docker-compose 一键启动项目（包含前端和后端环境），在运行之前，先复制根目录配置模板并填补 `.env` 里的环境变量：
-
-```bash
-cp .env.example .env
-```
-
-* 容器启动时不再读取项目目录里的 `backend/.env`，请确保将配置以环境变量的形式传入。
-* `docker-compose.yaml` 中显式配置了必要的运行时代理和 API keys，支持传入 `GOOGLE_MAPS_API_KEY` 与 `GOOGLE_MAPS_PROXY` 等变量；其中 `GOOGLE_MAPS_PROXY` 只用于后端 Google Maps 服务，不会影响 LLM、小红书或高德请求。
-* 前端构建期变量 `VITE_AMAP_WEB_JS_KEY` 与 `VITE_AMAP_SECURITY_JS_CODE` 会通过 `build.args` 自动注入前端；修改后需要重新构建镜像。
-* 前端设置页可修改后端运行时配置（LLM、小红书、高德 Web 服务 Key、Google Maps Key/代理等）。敏感字段会被遮罩返回，保存遮罩值时后端会保持原密钥不变。
-
-根目录 `.env` 示例：
-
-```env
-LLM_API_KEY=your_api_key
-LLM_BASE_URL=https://your-openai-compatible-endpoint/v1
-LLM_MODEL_ID=your_model
-XHS_COOKIE="a1=xxx; web_session=xxx"
-VITE_AMAP_WEB_KEY=your_amap_web_service_key
-VITE_AMAP_WEB_JS_KEY=your_amap_web_js_key
-VITE_AMAP_SECURITY_JS_CODE=your_amap_security_js_code
-GOOGLE_MAPS_API_KEY=
-GOOGLE_MAPS_PROXY=
-```
-
-本地开发仍可按下面步骤分别配置和启动 `backend/.env` 和 `frontend/.env`。
-
-### 本地开发
-
-#### 1. 后端启动
-
-```bash
-# 进入后端主目录
 cd backend
-
-# 安装小红书签名引擎的 Node.js 依赖
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 npm install
-
-# 使用 uv 创建虚拟环境并安装依赖
-uv venv .venv
-
-# 激活虚拟环境
-source .venv/bin/activate  # Windows: .venv\Scripts\activate
-
-# 安装项目依赖包
-uv pip install -r requirements.txt
-
-# 复制配置文件并填入相应的 API KEY
-cp .env.example .env
-# [必填] LLM_API_KEY, LLM_BASE_URL, LLM_MODEL_ID（选择有结构化输出能力的模型）
-# [必填] VITE_AMAP_WEB_KEY (高德地图 web服务 类型的key)
-# [必填] XHS_COOKIE（小红书网页端登录后的Cookie）
-# [选填] GOOGLE_MAPS_API_KEY, GOOGLE_MAPS_PROXY（如果需要支持 Google 地图引擎）
-#         GOOGLE_MAPS_PROXY 只作用于 Google Maps 后端服务，不影响 LLM/小红书/高德。
-
-# 启动 FastAPI (推荐通过 uvicorn)
-uvicorn app.api.main:app --host 0.0.0.0 --port 8000 --reload
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-API 启动后，您可以访问 `http://localhost:8000/docs` 查看互动文档。
+编辑 `backend/.env`，然后在同一终端启动服务。这里的 npm 依赖用于可选的小红书签名。
 
-#### 2. 前端启动
+| 配置 | 填写方式 |
+| --- | --- |
+| `LLM_PROVIDER=openai` | 填写 `LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL_ID`，支持 OpenAI 兼容接口 |
+| `LLM_PROVIDER=anthropic` | 填写 `ANTHROPIC_API_KEY`、`ANTHROPIC_BASE_URL`、`ANTHROPIC_MODEL`。两种提供商选一，模型名按账户权限调整 |
+| `VITE_AMAP_WEB_KEY` | 高德 Web 服务 Key，仅放在后端或 Compose 根配置，用于 POI、天气和路径请求 |
+| `XHS_COOKIE` | 可留空。仅使用有权访问的内容，亦可直接到知识库导入攻略 |
+| `ENABLE_USER_MEMORY` | 默认关闭。开启后可用 `MEMORY_USE_SQLITE=true` 持久化记忆 |
 
-```bash
-# 进入前端主目录
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -m uvicorn app.api.main:app --reload --port 8000
+```
+
+检查 [健康状态](http://127.0.0.1:8000/health) 或打开 [API 文档](http://127.0.0.1:8000/docs)。
+
+### 本地前端
+
+另开终端，进入前端目录。
+
+```powershell
 cd frontend
-
-# 使用 npm (或 pnpm/yarn) 安装依赖
-npm install
-
-# 复制配置文件并填入相应的 Key
-cp .env.example .env
-# [必填] VITE_AMAP_WEB_JS_KEY 必须是 Web端(JS API) 类型的key
-# [必填] VITE_AMAP_SECURITY_JS_CODE 为 Web端(JS API) 安全密钥 JSCode
-# [可选] VITE_API_BASE_URL 默认为 http://localhost:8000；同源部署可留空
-
-# 启动 Vite 开发服务器
-npm run dev
+npm ci
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
+在 `frontend/.env` 填写高德 Web 端的 `VITE_AMAP_WEB_JS_KEY` 与 `VITE_AMAP_SECURITY_JS_CODE`。浏览器能看到构建时注入的值，请限制可用域名，不要在前端存放服务端密钥或 Cookie。保留空的 `VITE_API_BASE_URL`，运行 `npm run dev`，访问 [工作台](http://localhost:5173)。Vite 将 `/api` 代理到 8000 端口。
 
+### Docker Compose
 
----
+在仓库根目录执行以下步骤。Compose 只需根目录配置，填写以上模型和高德参数。
 
-## 目录结构与关键代码导读
-
-```text
-TripStar/
-├── backend/                       # Python FastAPI 后端
-│   ├── app/
-│   │   ├── api/routes/            # 核心路由 (trip.py, poi.py, chat.py)
-│   │   ├── agents/                # 多智能体定义与编排 (trip_planner_agent.py 并发核心)
-│   │   ├── services/              # 业务逻辑封装
-│   │   │   ├── xhs_service.py     # 小红书搜索/SSR抓取/LLM提纯/搜图
-│   │   │   ├── llm_service.py     # LLM 客户端封装
-│   │   │   └── knowledge_graph_service.py  # 知识图谱构建
-│   │   └── models/                # Pydantic 类型定义 (schemas.py)
-│   └── .env                       # 本地开发环境变量载体（Docker 部署时不打进镜像）
-│
-├── frontend/                      # Vue 3 互动前端
-│   ├── src/
-│   │   ├── views/                 # 主路由视图 (Home.vue 表单输入; Result.vue 路书展示)
-│   │   ├── components/            # 独立复用的 UI / 背景组件
-│   │   └── services/              # Axios 异步轮询及配置重试逻辑 (api.ts)
-│   ├── index.html                 # 入口挂载及高德地图 SecurityKey 占位符
-│   ├── .env                       # 本地前端开发环境变量（Docker 构建时忽略）
-│   └── package.json
-│
-├── Dockerfile                     # 通用生产发布容器脚本
-├── docker-compose.yaml            # 一键容器编排
-└── README.md
+```powershell
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
+# 填好根目录 .env 后执行
+docker compose up -d --build
+docker compose ps
 ```
 
-> 下面是部分运行结果，丰富的功能探索中...
+打开 [寻迹](http://localhost:7860) 或 [健康检查](http://localhost:7860/health)。前端由同一服务托管，修改浏览器地图配置后需重新构建。命名卷 `xunji_data` 挂载到 `/app/backend/data`，行程数据库为该目录下的 `app.db`。旧部署迁移前请备份原卷，新卷不会自动继承旧数据。
 
-<img width="1600" height="799" alt="image" src="https://github.com/user-attachments/assets/20221707-c115-4da7-aa49-80eec772bc33" />
-<img width="1598" height="801" alt="image" src="https://github.com/user-attachments/assets/1b4b745e-98f1-4868-a6dd-d32909077713" />
-<img width="1649" height="805" alt="image" src="https://github.com/user-attachments/assets/fe775f15-7a1e-467e-a1c4-f97361e13d95" />
-<img width="1599" height="823" alt="image" src="https://github.com/user-attachments/assets/a262a33d-4dbc-4f5a-b392-9b2d0ab66a31" />
-<img width="1599" height="741" alt="image" src="https://github.com/user-attachments/assets/2c236df0-6ad2-44a0-8976-93d84ea14b1f" />
+设置页保存的 `backend/runtime_settings.json` 会覆盖对应环境变量，且位于数据卷之外。长期配置请使用环境变量。建议仅在可信环境使用，公开部署前需对设置和数据接口增加访问控制。
 
+## 质量与复现
 
+**156 项自动化测试**覆盖后端 126 项 unittest 和前端 30 项 Vitest。下表单列离线评测，不重复计入测试总数。
 
+### 12 场景离线评测基准表
 
-## 后续优化方向
-- [x] ~~接入小红书，获得高质量计划~~
-- [x] ~~景点图片改为从小红书获取~~
-- [x] ~~景点提前预约提示~~
-- [x] ~~接入 Google Maps，实现国内外双引擎自动降级回退~~
-- [x] ~~模型返回语言国际化适配及底层知识图谱多语言支持~~
-- [x] ~~可查看历史计划支持，通过任务和后端持久化解决~~
-- [x] ~~支持代理配置 (HTTP/SOCKS5) 以确保国内可用 Google 服务~~
-- [x] ~~修改导出图片的外观，增加地图，提高可读性~~
-- [x] ~~支持多城市旅行~~
-- [ ] 添加小红书链接以及美食推荐增强
-- [ ] 前端优化
-- [ ] 车程信息
-- [ ] 服务器在线部署
+本次运行 **12/12 通过**，平均每场景 **48.1 ms**。评测使用固定模型响应、地图数据和隔离的知识库，耗时随机器变化，不代表在线请求延迟。
 
+| 指标 | 结果 | 判定范围 |
+| --- | ---: | --- |
+| 解析后 JSON 有效 | 100.0% | 12/12，TripPlan 序列化再解析后相等 |
+| 来源可追溯 | 100.0% | 12/12，逐站比对来源 URL 和坐标 |
+| 预期冲突检出 | 100.0% | 3/3，闭馆、长途转场、游览时间不足，校验告警类型和目标景点 |
+| 雨天 GraphRAG 室内召回 | 100.0% | 1/1，成都博物馆进入提示词候选前两名，包含天气适配建议 |
 
+| 场景 | 结果 | 优化前 km | 优化后 km | 降幅 |
+| --- | --- | ---: | ---: | ---: |
+| 北京历史文化与周一闭馆 | 通过 | 5.53 | 5.53 | 0.0% |
+| 西安唐文化与顺路组合 | 通过 | 20.29 | 3.15 | 84.5% |
+| 成都亲子雨天室内召回 | 通过 | 4.25 | 4.25 | 0.0% |
+| 上海密集周末 | 通过 | 23.60 | 7.07 | 70.1% |
+| 杭州西湖与西溪跨日聚类 | 通过 | 15.80 | 2.00 | 87.3% |
+| 北京至西安城际预算 | 通过 | 13.30 | 11.24 | 15.5% |
+| 南京古迹来源校验 | 通过 | 9.83 | 6.28 | 36.2% |
+| 重庆长途通勤告警 | 通过 | 79.43 | 79.43 | 0.0% |
+| 苏州园林分段开放 | 通过 | 0.74 | 0.74 | 0.0% |
+| 厦门无 Cookie 高德回退 | 通过 | 7.76 | 4.65 | 40.1% |
+| 广州美食与 JSON 修复 | 通过 | 6.51 | 3.94 | 39.4% |
+| 长沙周末锁定重规划 | 通过 | 3.64 | 3.64 | 0.0% |
+| **场景均值** | **12/12** | **15.89** | **10.99** | **31.1%** |
 
-## Star History
-<img width="869" height="611" alt="image" src="https://github.com/user-attachments/assets/7ca4e182-c3b3-47ac-9797-2e1867130660" />
+距离累计每日相邻景点间的直线距离，不含城际交通。降幅先按场景计算再等权平均。重庆场景保留了长途路段，正确提示大足石刻的通勤风险即可通过该项检查。
 
+### 运行测试与构建
 
-## 🙏 致谢
-感谢 [linuxdo](https://linux.do/) 社区的交流、分享与反馈，让 TripStar 的迭代更高效，同时欢迎大家进群交流反馈
-<img width="431" height="411" alt="image" src="https://github.com/user-attachments/assets/118d46c0-a8e9-42fb-8110-c233fc4f6277" />
+安装依赖后，从根目录运行。离线评测无需真实模型、地图或小红书凭据。
 
+```powershell
+Push-Location backend
+.\.venv\Scripts\python.exe -X utf8 -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe -X utf8 -m evals.runner
+# 如需逐场景的检查项和耗时，可追加 --json
+Pop-Location
+
+Push-Location frontend
+npx vue-tsc --noEmit
+npm run test
+npm run build
+Pop-Location
+```
+
+## 多端路线图
+
+当前交付 Web 工作台。HTTP 请求、Pinia 行程状态和浏览器会话分别位于 `frontend/src/services`、`stores` 和 `platform`。后续可评估 Tauri 桌面端、Capacitor 移动端，并为小程序复用 API 契约和适用的状态逻辑。各端仍需适配地图、存储、权限和界面交互。

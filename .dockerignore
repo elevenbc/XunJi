@@ -16,3 +16,6 @@ MiroFish-main
 .venv
 backend/.venv
 backend/data
+**/.env*
+backend/runtime_settings.json
+backend/node_modules

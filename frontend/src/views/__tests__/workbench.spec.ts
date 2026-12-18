@@ -39,7 +39,7 @@ describe('workbench rendering', () => {
     cacheTrip({ success: true, message: '', revision: 4, plan_id: 'abc' }, 'abc')
     const { app } = await setup('/')
     const html = await renderToString(app)
-    expect(html).toContain('国内 AI 旅行工作台')
+    expect(html).toContain('寻迹 XunJi')
     expect(html).toContain('生成可执行行程')
     expect(html).toContain('共 3 天')
     expect(html).toContain('/result?plan_id=abc')

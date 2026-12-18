@@ -25,7 +25,7 @@ export default defineConfig(({ mode }) => {
       {
         // Vite 的 %VAR% 替换在变量未定义时会保留占位符原文。
         // 高德安全密钥未配置时应注入空串，而不是 "%VITE_AMAP_SECURITY_JS_CODE%"。
-        name: 'tripstar-inject-amap-security-code',
+        name: 'xunji-inject-amap-security-code',
         transformIndexHtml(html: string) {
           return html.replaceAll('%VITE_AMAP_SECURITY_JS_CODE%', amapSecurityJsCode)
         },

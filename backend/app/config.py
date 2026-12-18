@@ -20,8 +20,8 @@ class Settings(BaseSettings):
     """应用配置"""
 
     # 应用基本配置
-    app_name: str = "TripStar 国内 AI 旅行规划工作台"
-    app_version: str = "2.0.0"
+    app_name: str = "寻迹 XunJi"
+    app_version: str = "1.0.0"
     debug: bool = False
 
     # 服务器配置

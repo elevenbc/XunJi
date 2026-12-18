@@ -42,7 +42,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title=settings.app_name,
     version=settings.app_version,
-    description="TripStar 国内旅行规划助手 API",
+    description="寻迹 (XunJi) — 可核验、防折返、知识图谱驱动的国内 AI 旅行规划工作台 API",
     docs_url="/docs",
     redoc_url="/redoc",
     lifespan=lifespan,
