@@ -223,7 +223,7 @@ class TripPlan(BaseModel):
 
 # ============ 知识图谱数据模型 ============
 
-class GraphNode(BaseModel):
+class GraphNode(BaseModel, extra="allow"):
     """图谱节点"""
     id: str = Field(..., description="节点ID")
     name: str = Field(..., description="节点名称")
@@ -233,7 +233,7 @@ class GraphNode(BaseModel):
     value: Optional[str] = Field(default="", description="附加信息")
 
 
-class GraphEdge(BaseModel):
+class GraphEdge(BaseModel, extra="allow"):
     """图谱边"""
     source: str = Field(..., description="源节点ID")
     target: str = Field(..., description="目标节点ID")

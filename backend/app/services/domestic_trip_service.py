@@ -10,6 +10,7 @@ import httpx
 
 from ..config import get_settings
 from ..models.schemas import Attraction, Budget, DayPlan, OpeningHoursInfo, SourceReference, TripPlan, TripWarning
+from .geo import haversine_meters, is_domestic
 from .opening_hours import opening_warning, opening_windows
 
 CHINA_TZ = timezone(timedelta(hours=8))
@@ -25,12 +26,6 @@ def _text(value) -> str:
 
 def _name(value: str) -> str:
     return re.sub(r"[\s·•()（）\-]", "", value).casefold()
-
-
-def _distance(a: tuple[float, float], b: tuple[float, float]) -> float:
-    lon1, lat1, lon2, lat2 = map(math.radians, (*a, *b))
-    h = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
-    return 6371000 * 2 * math.asin(min(1, math.sqrt(h)))
 
 
 def match_poi(attraction: Attraction, pois: list[dict], city: str = "") -> Optional[dict]:
@@ -51,9 +46,9 @@ def match_poi(attraction: Attraction, pois: list[dict], city: str = "") -> Optio
             continue
         try:
             lon, lat = map(float, poi["location"].split(","))
-            if not (73 <= lon <= 136 and 18 <= lat <= 54):
+            if not is_domestic(lon, lat):
                 continue
-            separation = _distance(
+            separation = haversine_meters(
                 (attraction.location.longitude, attraction.location.latitude), (lon, lat)
             )
             if separation > 2000:

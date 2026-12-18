@@ -12,9 +12,14 @@ from anthropic import APITimeoutError as AnthropicTimeout
 from loguru import logger
 from openai import APITimeoutError as OpenAITimeout
 
-from ..models.schemas import SourceReference, TripPlan, TripRequest
+from ..knowledge_graph.retriever import GraphRAGContext, retrieve_city_subgraph
+from ..models.schemas import Location, SourceReference, TripPlan, TripRequest
 from ..services.amap_service import get_amap_service
+from ..services.geo import is_domestic
+from ..services.knowledge_ingestion import poi_evidence
 from ..services.llm_service import LLMResponse, get_llm
+from ..storage.database import get_default_db_path
+from ..storage.knowledge_repository import KnowledgeRepository
 from .prompts import PLANNER_SYSTEM_PROMPT, build_planner_user_prompt, format_hotel_context, format_weather_context
 from .response_parser import parse_trip_plan, repair_json_with_llm
 
@@ -28,6 +33,7 @@ class PlanningMetrics:
     total_tokens: int = 0
     llm_latency_ms: int = 0
     fallbacks: list[str] = field(default_factory=list)
+    graph_rag_hits: dict[str, int] = field(default_factory=dict)
 
     def record(self, response: LLMResponse) -> None:
         self.prompt_tokens += response.prompt_tokens
@@ -86,14 +92,31 @@ def _attach_evidence(plan: TripPlan, request: TripRequest, evidence: dict) -> No
             item = sources.get(attraction.name, {})
             attraction.sources = [SourceReference.model_validate(ref) for ref in item.get("sources", [])]
             attraction.name_zh = item.get("name_zh", "")
+            location = item.get("location")
+            if location and is_domestic(location.get("longitude"), location.get("latitude")):
+                attraction.location = Location.model_validate(location)
             attraction.ticket_price_source = "estimated"
 
 
 class DomesticTripPlanner:
-    def __init__(self, llm=None, amap_service=None):
+    def __init__(self, llm=None, amap_service=None, knowledge_repository: KnowledgeRepository | None = None):
         self.llm = llm if llm is not None else get_llm()
         self.amap_service = amap_service if amap_service is not None else get_amap_service()
+        self.knowledge_repository = knowledge_repository
         self.last_metrics: PlanningMetrics | None = None
+
+    def _retrieve_graph(self, city: str, request: TripRequest, forecasts: list) -> GraphRAGContext:
+        repository = self.knowledge_repository
+        if repository is None:
+            # A real collection initializes SQLite. Read-only recall should never
+            # create the application DB when the collector was replaced or skipped.
+            if not os.getenv("APP_DB_PATH") and not get_default_db_path().is_file():
+                return GraphRAGContext(city)
+            repository = KnowledgeRepository()
+        return retrieve_city_subgraph(
+            city, preferences=request.preferences, weather_forecasts=forecasts,
+            free_text=request.free_text_input or "", repository=repository,
+        )
 
     async def _collect_city(self, city: str, request: TripRequest, evidence: dict, metrics: PlanningMetrics):
         from ..services.xhs_service import XHSCookieExpiredError, search_xhs_attractions
@@ -116,14 +139,15 @@ class DomesticTripPlanner:
             metrics.fallbacks.append(f"{kind}:{city}")
             return None
 
+        options = {"repository": self.knowledge_repository} if self.knowledge_repository is not None else {}
         attractions, forecasts, hotels = await _gather_collectors(
-            collect("attractions", asyncio.to_thread(search_xhs_attractions, city, keywords, language, evidence)),
+            collect("attractions", asyncio.to_thread(search_xhs_attractions, city, keywords, language, evidence, **options)),
             collect("weather", self.amap_service.aget_weather(city)),
             collect("hotels", self.amap_service.asearch_poi(hotel_query, city, limit=5)),
         )
         return (
             attractions or f"{city}暂无景点采集结果，请仅推荐有把握的真实景点。",
-            format_weather_context(city, forecasts or []),
+            forecasts or [],
             format_hotel_context(city, hotels or []),
         )
 
@@ -162,15 +186,28 @@ class DomesticTripPlanner:
                 results = await _gather_collectors(*(
                     self._collect_city(city, request, items, metrics) for city, items in evidence.items()
                 ))
-            attractions, weather, hotels = {}, {}, {}
-            for city, result in zip(evidence, results):
-                attractions[city], weather[city], hotels[city] = result
+            attractions, weather, hotels, graph_context = {}, {}, {}, {}
+            with metrics.stage("graph_rag"):
+                for city, result in zip(evidence, results):
+                    attractions[city], forecasts, hotels[city] = result
+                    weather[city] = format_weather_context(city, forecasts)
+                    metrics.graph_rag_hits[city] = 0
+                    try:
+                        context = await asyncio.to_thread(self._retrieve_graph, city, request, forecasts)
+                        for name, item in poi_evidence(context.selected_pois).items():
+                            evidence[city].setdefault(name, item)
+                        graph_context[city] = context.prompt_text
+                        metrics.graph_rag_hits[city] = len(context.selected_pois)
+                    except Exception as exc:
+                        logger.warning("Graph retrieval failed city={} error={}", city, type(exc).__name__)
+                        metrics.fallbacks.append(f"graph_rag:{city}")
 
             await _progress(progress_callback, "weather_search", "正在整理各城市天气预报...", 65)
             await _progress(progress_callback, "hotel_search", "正在汇总住宿建议与出行偏好...", 75)
             with metrics.stage("memory"):
                 memory = await _memory(request, metrics)
-            prompt = build_planner_user_prompt(request, attractions, weather, hotels, memory)
+            prompt = build_planner_user_prompt(request, attractions, weather, hotels, memory,
+                                               graph_context=graph_context)
             messages = [
                 {"role": "system", "content": PLANNER_SYSTEM_PROMPT},
                 {"role": "user", "content": prompt},

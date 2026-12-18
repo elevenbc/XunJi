@@ -49,7 +49,7 @@ def format_hotel_context(city: str, hotels: list[POIInfo]) -> str:
 
 def build_planner_user_prompt(
     request: TripRequest, attractions: dict[str, str], weather: dict[str, str],
-    hotels: dict[str, str], memory_snippet: str = "",
+    hotels: dict[str, str], memory_snippet: str = "", graph_context: dict[str, str] | None = None,
 ) -> str:
     language = (request.language or "zh").lower().split("-")[0]
     target = {"zh": "简体中文", "en": "English", "ja": "日本語"}.get(language, language)
@@ -70,5 +70,7 @@ def build_planner_user_prompt(
             f"天气：{weather.get(city, '无')}",
             f"酒店：{hotels.get(city, '无')}",
         ])
+        if graph_context and graph_context.get(city):
+            lines.extend(["【城市知识图谱推荐子图与顺路组合】", graph_context[city]])
         start += stay.days
     return "\n".join(lines)

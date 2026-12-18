@@ -6,6 +6,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
+from ...knowledge_graph.city_graph import CityKnowledgeGraph
 from ...services.knowledge_ingestion import ExtractionError, import_user_guide
 from ...storage.knowledge_repository import KnowledgeRepository
 
@@ -42,6 +43,11 @@ async def import_guide(guide: GuideImport, repository: Repository):
 @router.get("/cities")
 def list_cities(repository: Repository):
     return {"items": repository.list_cities_summary()}
+
+
+@router.get("/cities/{city}/graph")
+def city_graph(city: str, repository: Repository):
+    return CityKnowledgeGraph(city, repository).to_echarts()
 
 
 @router.get("/cities/{city}")
