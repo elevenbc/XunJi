@@ -7,6 +7,9 @@ from typing import List, Dict, Any
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings
 from dotenv import load_dotenv
+from loguru import logger
+
+from .storage.database import get_default_db_path
 
 # 加载环境变量
 # 首先尝试加载当前目录的.env
@@ -17,7 +20,7 @@ class Settings(BaseSettings):
     """应用配置"""
 
     # 应用基本配置
-    app_name: str = "TripStar智能旅行助手"
+    app_name: str = "TripStar 国内 AI 旅行规划工作台"
     app_version: str = "2.0.0"
     debug: bool = False
 
@@ -32,7 +35,7 @@ class Settings(BaseSettings):
     vite_amap_web_key: str = ""
     vite_amap_web_js_key: str = ""
 
-    # Google Maps API配置
+    # 仅为兼容旧版设置页保留
     google_maps_api_key: str = ""
     google_maps_proxy: str = ""
 
@@ -111,7 +114,7 @@ def _load_runtime_overrides() -> Dict[str, Any]:
         if isinstance(data, dict):
             return {k: data[k] for k in _RUNTIME_SETTING_KEYS if k in data}
     except Exception as e:
-        print(f"⚠️  读取运行时配置失败，已回退到环境变量: {e}")
+        logger.warning("读取运行时配置失败，已回退到环境变量: {}", e)
     return {}
 
 
@@ -224,7 +227,12 @@ def update_runtime_settings(updates: Dict[str, Any]) -> Dict[str, str]:
     return get_runtime_settings()
 
 
-# 验证必要的配置
+def _llm_api_key() -> str:
+    if settings.llm_provider.lower() == "anthropic":
+        return settings.anthropic_api_key or os.getenv("ANTHROPIC_API_KEY") or os.getenv("CLAUDE_API_KEY", "")
+    return settings.openai_api_key or os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY", "")
+
+
 def validate_config():
     """验证配置是否完整"""
     warnings = []
@@ -232,37 +240,26 @@ def validate_config():
     if not settings.vite_amap_web_key:
         warnings.append("VITE_AMAP_WEB_KEY未配置，景点地理编码等功能将不可用")
 
-    llm_api_key = settings.openai_api_key or os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
-    if not llm_api_key:
+    if not _llm_api_key():
         warnings.append("LLM API Key未配置，AI 生成功能将不可用")
 
-    if warnings:
-        print("\n⚠️  配置警告:")
-        for w in warnings:
-            print(f"  - {w}")
+    for warning in warnings:
+        logger.warning("配置警告: {}", warning)
 
     return True
 
 
-# 打印配置信息(用于调试)
 def print_config():
-    """打印当前配置(隐藏敏感信息)"""
-    print(f"应用名称: {settings.app_name}")
-    print(f"版本: {settings.app_version}")
-    print(f"服务器: {settings.host}:{settings.port}")
-    print(f"高德地图API Key: {'已配置' if settings.vite_amap_web_key else '未配置'}")
-    print(f"高德地图JS Key: {'已配置' if settings.vite_amap_web_js_key else '未配置'}")
-    print(f"Google Maps API Key: {'已配置' if settings.google_maps_api_key else '未配置'}")
-    print(f"Google Maps Proxy: {settings.google_maps_proxy or '未配置'}")
-    print(f"小红书Cookie: {'已配置' if settings.xhs_cookie else '未配置'}")
+    """记录启动配置，避免输出密钥和 Cookie。"""
+    def status(value):
+        return "已配置" if value else "未配置"
 
-    # 检查LLM配置
-    llm_api_key = settings.openai_api_key or os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
-    llm_base_url = settings.openai_base_url
-    llm_model = settings.openai_model
-
-    print(f"LLM API Key: {'已配置' if llm_api_key else '未配置'}")
-    print(f"LLM Base URL: {llm_base_url}")
-    print(f"LLM Model: {llm_model}")
-    print(f"日志级别: {settings.log_level}")
-
+    logger.info("{} v{} ({}:{})", settings.app_name, settings.app_version, settings.host, settings.port)
+    logger.info("高德 Web Key {}，JS Key {}，小红书 Cookie {}",
+                status(settings.vite_amap_web_key), status(settings.vite_amap_web_js_key),
+                status(settings.xhs_cookie))
+    anthropic = settings.llm_provider.lower() == "anthropic"
+    logger.info("LLM 提供商 {}，模型 {}，API Key {}", settings.llm_provider,
+                settings.anthropic_model if anthropic else settings.openai_model,
+                status(_llm_api_key()))
+    logger.info("数据库 {}，日志级别 {}", get_default_db_path(), settings.log_level)

@@ -3,6 +3,7 @@
 从 TripPlan 数据中提取实体(节点)和关系(边)，生成力导向图数据
 """
 
+from loguru import logger
 from typing import Dict, Any, List
 from ..models.schemas import TripPlan
 
@@ -110,7 +111,7 @@ def build_knowledge_graph(trip_plan: TripPlan, language: str = "zh") -> Dict[str
         }
     """
     lang = (language or "zh").strip().lower().split("-")[0]
-    print(f"[KG] build_knowledge_graph called with language='{language}' -> resolved lang='{lang}'")
+    logger.debug("知识图谱语言 {} -> {}", language, lang)
     nodes: List[Dict[str, Any]] = []
     edges: List[Dict[str, Any]] = []
     node_ids = set()

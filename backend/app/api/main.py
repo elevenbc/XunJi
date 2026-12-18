@@ -10,24 +10,42 @@ if hasattr(sys.stdout, 'reconfigure'):
 if hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
+from contextlib import asynccontextmanager
 from pathlib import Path
+from secrets import token_hex
+from time import perf_counter
+
+from loguru import logger
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from ..config import get_settings, validate_config, print_config
 from .routes import trip, poi, map as map_routes, chat, settings as settings_routes, memory_routes
 
 # 获取配置
 settings = get_settings()
 
-# 创建FastAPI应用
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    print_config()
+    validate_config()
+    trip.task_manager.bootstrap()
+    logger.info("{} 已启动", app.title)
+    try:
+        yield
+    finally:
+        logger.info("{} 正在关闭", app.title)
+
+
 app = FastAPI(
     title=settings.app_name,
     version=settings.app_version,
     description="TripStar 国内旅行规划助手 API",
     docs_url="/docs",
-    redoc_url="/redoc"
+    redoc_url="/redoc",
+    lifespan=lifespan,
 )
 
 @app.middleware("http")
@@ -50,7 +68,40 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Request-ID"],
 )
+
+
+@app.middleware("http")
+async def trace_request(request: Request, call_next):
+    request_id = request.headers.get("X-Request-ID") or token_hex(8)
+    request.state.request_id = request_id
+    started = perf_counter()
+    status_code = 500
+    with logger.contextualize(request_id=request_id):
+        try:
+            response = await call_next(request)
+            status_code = response.status_code
+            response.headers["X-Request-ID"] = request_id
+            return response
+        finally:
+            duration_ms = (perf_counter() - started) * 1000
+            logger.bind(request_id=request_id).info(
+                "{} {} -> {} ({:.1f}ms) [request_id={}]",
+                request.method, request.scope["path"], status_code, duration_ms, request_id,
+            )
+
+
+
+@app.exception_handler(Exception)
+async def unhandled_error(request: Request, exc: Exception):
+    # 未捕获异常的 500 响应由外层 ServerErrorMiddleware 生成。
+    logger.exception("Unhandled error on {} {}", request.method, request.scope.get("path", ""))
+    return PlainTextResponse(
+        "Internal Server Error", status_code=500,
+        headers={"X-Request-ID": request.state.request_id},
+    )
+
 
 # 注册路由
 app.include_router(trip.router, prefix="/api")
@@ -59,39 +110,6 @@ app.include_router(map_routes.router, prefix="/api")
 app.include_router(chat.router, prefix="/api")
 app.include_router(settings_routes.router, prefix="/api")
 app.include_router(memory_routes.router, prefix="/api")
-
-
-@app.on_event("startup")
-async def startup_event():
-    """应用启动事件"""
-    print("\n" + "="*60)
-    print(f"🚀 {settings.app_name} v{settings.app_version}")
-    print("="*60)
-    
-    # 打印配置信息
-    print_config()
-    
-    # 验证配置
-    try:
-        validate_config()
-        print("\n✅ 配置验证通过")
-    except ValueError as e:
-        print(f"\n❌ 配置验证失败:\n{e}")
-        print("\n请检查环境变量配置；本地开发可通过 .env 提供，Docker 部署请通过容器环境变量提供")
-        raise
-    
-    print("\n" + "="*60)
-    print("📚 API文档: http://localhost:8000/docs")
-    print("📖 ReDoc文档: http://localhost:8000/redoc")
-    print("="*60 + "\n")
-
-
-@app.on_event("shutdown")
-async def shutdown_event():
-    """应用关闭事件"""
-    print("\n" + "="*60)
-    print("👋 应用正在关闭...")
-    print("="*60 + "\n")
 
 
 @app.get("/")

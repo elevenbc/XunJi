@@ -4,7 +4,7 @@ import asyncio
 import json
 import os
 import uuid
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
@@ -21,13 +21,7 @@ from ...storage.trip_repository import RevisionConflict
 task_manager = TripTaskManager()
 
 
-@asynccontextmanager
-async def _lifespan(app):
-    task_manager.bootstrap()
-    yield
-
-
-router = APIRouter(prefix="/trip", tags=["旅行规划"], lifespan=_lifespan)
+router = APIRouter(prefix="/trip", tags=["旅行规划"])
 
 
 @router.post(

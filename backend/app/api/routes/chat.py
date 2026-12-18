@@ -1,5 +1,6 @@
 """AI 行程问答路由"""
 
+from loguru import logger
 from fastapi import APIRouter, HTTPException
 from ...models.schemas import TripChatRequest, TripChatResponse
 from ...services.chat_service import chat_with_trip_context
@@ -24,7 +25,7 @@ async def ask_about_trip(request: TripChatRequest):
         AI 回复
     """
     try:
-        print(f"\n💬 收到行程问答: {request.message[:50]}...")
+        logger.debug("收到行程问答")
 
         # 将 history 转换为 dict 列表
         history = [{"role": m.role, "content": m.content} for m in (request.history or [])]
@@ -35,7 +36,7 @@ async def ask_about_trip(request: TripChatRequest):
             history=history,
         )
 
-        print(f"✅ AI 回复: {reply[:80]}...")
+        logger.debug("行程问答完成")
 
         return TripChatResponse(
             success=True,
@@ -43,9 +44,7 @@ async def ask_about_trip(request: TripChatRequest):
         )
 
     except Exception as e:
-        print(f"❌ 行程问答失败: {e}")
-        import traceback
-        traceback.print_exc()
+        logger.exception("行程问答失败")
         raise HTTPException(
             status_code=500,
             detail=f"AI问答服务异常: {str(e)}"

@@ -161,15 +161,14 @@ class AmapTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(empty.get_poi_detail("id"), {})
         self.send.assert_awaited_once()
 
-    def test_collector_uses_domestic_poi_even_with_google_configured(self):
+    def test_collector_geocodes_chinese_name_with_amap(self):
         from app.services.xhs_service import geocode_amap
-        with patch("app.services.map_dispatcher.get_settings", return_value=SimpleNamespace(google_maps_api_key="key")), \
-             patch("app.services.amap_service.get_amap_service", return_value=self.maps):
-            self.send.return_value = httpx.Response(200, json={"status": "1", "pois": [
-                {"name": "故宫", "location": "116.4,39.9"},
+        with patch("app.services.map_dispatcher.get_amap_service", return_value=self.maps):
+            self.send.return_value = httpx.Response(200, json={"status": "1", "geocodes": [
+                {"location": "116.4,39.9"},
             ]})
             self.assertEqual(geocode_amap("Palace", "北京", name_zh="故宫"), {"longitude": 116.4, "latitude": 39.9})
-            self.assertEqual(self.send.await_args.args[0].url.params["keywords"], "故宫")
+            self.assertEqual(self.send.await_args.args[0].url.params["address"], "故宫")
 
 
 class ParserTests(unittest.TestCase):

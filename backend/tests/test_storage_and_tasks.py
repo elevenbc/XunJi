@@ -125,6 +125,7 @@ class RepositoryTests(unittest.TestCase):
             "status": "processing", "request_payload": {"city": "北京"},
         }), encoding="utf-8")
         manager = TripTaskManager(self.repo)
+        manager.bootstrap()
         app = FastAPI()
         app.include_router(trip.router, prefix="/api")
         with patch.object(trip, "task_manager", manager), TestClient(app) as client:

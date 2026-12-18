@@ -1,5 +1,6 @@
 """POI相关API路由"""
 
+from loguru import logger
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 from typing import List, Optional
@@ -44,7 +45,7 @@ async def get_poi_detail(poi_id: str):
         )
         
     except Exception as e:
-        print(f"❌ 获取POI详情失败: {str(e)}")
+        logger.error("获取 POI 详情失败: {}", e)
         raise HTTPException(
             status_code=500,
             detail=f"获取POI详情失败: {str(e)}"
@@ -78,7 +79,7 @@ async def search_poi(keywords: str, city: str = "北京"):
         }
 
     except Exception as e:
-        print(f"❌ 搜索POI失败: {str(e)}")
+        logger.error("搜索 POI 失败: {}", e)
         raise HTTPException(
             status_code=500,
             detail=f"搜索POI失败: {str(e)}"
@@ -111,7 +112,7 @@ async def get_attraction_photo(name: str, city: Optional[str] = None):
 
         if not photo_url:
             # 兜底：交由前端展示默认占位图
-            print(f"⚠️ 无法为 {name} 找到对应的小红书景点图片，返回空")
+            logger.warning("未找到 {} 的小红书景点图片", name)
             photo_url = ""
             
         return {
@@ -124,7 +125,7 @@ async def get_attraction_photo(name: str, city: Optional[str] = None):
         }
 
     except Exception as e:
-        print(f"❌ 获取景点图片失败: {str(e)}")
+        logger.error("获取景点图片失败: {}", e)
         raise HTTPException(
             status_code=500,
             detail=f"获取景点图片失败: {str(e)}"
