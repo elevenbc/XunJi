@@ -246,7 +246,7 @@ onUnmounted(() => {
         @click="includeHotels = !includeHotels">含酒店起终点</button>
       <span class="ml-auto text-xs muted">{{ all ? '全程' : 'Day ' + (trip.selectedDayIndex + 1) }} · {{ pointCount }} 个坐标</span>
     </div>
-    <nav v-if="all" aria-label="全程路线图例" class="flex shrink-0 items-center gap-2 overflow-x-auto pb-1">
+    <nav v-if="all" aria-label="全程路线图例" class="flex shrink-0 flex-wrap items-center gap-2">
       <button v-for="route in routes" :key="route.d" class="chip text-xs" @click="selectDay(route.d)">
         <span class="size-2.5 rounded-full" :style="{ backgroundColor: route.color }"></span>
         Day {{ route.d + 1 }} {{ route.city }}
