@@ -257,11 +257,45 @@ export interface TripChatRequest {
   message: string
   trip_plan: object
   history: ChatMessage[]
+  plan_id?: string
 }
 
 export interface TripChatResponse {
   success: boolean
   reply: string
+}
+
+export interface CopilotDiffItem {
+  day_index: number
+  action: string
+  description: string
+  before?: string | null
+  after?: string | null
+}
+
+export interface CopilotDiff {
+  summary: string
+  changes: CopilotDiffItem[]
+  budget_before: number
+  budget_after: number
+  budget_delta: number
+  distance_before_km: number
+  distance_after_km: number
+}
+
+export interface CopilotResponse extends TripChatResponse {
+  proposed_plan?: TripPlan | null
+  proposed_graph?: KnowledgeGraphData | null
+  diff?: CopilotDiff | null
+  rejected_actions: string[]
+}
+
+export interface ChatEntry extends ChatMessage {
+  diff?: CopilotDiff | null
+  proposedPlan?: TripPlan | null
+  proposedGraph?: KnowledgeGraphData | null
+  rejectedActions?: string[]
+  applied?: boolean
 }
 
 export interface PlanRevisionSummary {

@@ -2,6 +2,7 @@ import axios from 'axios'
 import type {
   BackendRuntimeSettings,
   CityKnowledgeGraphData,
+  CopilotResponse,
   GuideImportRequest,
   GuideImportResponse,
   KnowledgeCityDetail,
@@ -392,6 +393,15 @@ export async function askTrip(payload: TripChatRequest, signal?: AbortSignal) {
     // Older deployments expose the same contract under /ask.
     if (!axios.isAxiosError(error) || ![404, 405].includes(error.response?.status ?? 0)) throw error
     return (await ask('/api/chat/ask')).data
+  }
+}
+
+export async function askTripCopilot(payload: TripChatRequest, signal?: AbortSignal): Promise<CopilotResponse> {
+  try {
+    return (await apiClient.post<CopilotResponse>('/api/chat/copilot', payload, { signal })).data
+  } catch (error) {
+    if (!axios.isAxiosError(error) || ![404, 405].includes(error.response?.status ?? 0)) throw error
+    return { ...await askTrip(payload, signal), rejected_actions: [] }
   }
 }
 

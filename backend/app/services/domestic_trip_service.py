@@ -24,13 +24,13 @@ def _text(value) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
-def _name(value: str) -> str:
+def normalize_poi_name(value: str) -> str:
     return re.sub(r"[\s·•()（）\-]", "", value).casefold()
 
 
 def match_poi(attraction: Attraction, pois: list[dict], city: str = "") -> Optional[dict]:
     """名称、行政区与坐标共同消歧；不把首条搜索结果直接当成目标。"""
-    target = _name(attraction.name_zh or attraction.name)
+    target = normalize_poi_name(attraction.name_zh or attraction.name)
     best, best_score = None, 0.0
     for poi in pois:
         if not isinstance(poi, dict):
@@ -40,7 +40,7 @@ def match_poi(attraction: Attraction, pois: list[dict], city: str = "") -> Optio
             region = city.removesuffix("市")
             if region not in poi_city and poi_city.removesuffix("市") not in region:
                 continue
-        candidate = _name(_text(poi.get("name")))
+        candidate = normalize_poi_name(_text(poi.get("name")))
         score = SequenceMatcher(None, target, candidate).ratio()
         if not target or score < 0.8:
             continue

@@ -339,3 +339,35 @@ class TripChatResponse(BaseModel):
     """行程问答响应"""
     success: bool = Field(default=True, description="是否成功")
     reply: str = Field(..., description="AI回复内容")
+
+
+class CopilotDiffItem(BaseModel):
+    day_index: int
+    action: str
+    description: str
+    before: Optional[str] = None
+    after: Optional[str] = None
+
+
+class CopilotDiff(BaseModel):
+    summary: str
+    changes: List[CopilotDiffItem]
+    budget_before: float
+    budget_after: float
+    budget_delta: float
+    distance_before_km: float
+    distance_after_km: float
+
+
+class CopilotRequest(BaseModel):
+    message: str
+    trip_plan: dict
+    history: List[ChatMessage] = Field(default_factory=list)
+    plan_id: Optional[str] = None
+
+
+class CopilotResponse(TripChatResponse):
+    proposed_plan: Optional[TripPlan] = None
+    proposed_graph: Optional[dict] = None
+    diff: Optional[CopilotDiff] = None
+    rejected_actions: List[str] = Field(default_factory=list)

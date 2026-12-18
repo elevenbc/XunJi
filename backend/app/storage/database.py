@@ -15,9 +15,10 @@ def get_default_db_path() -> Path:
 
 
 @contextmanager
-def connect(db_path: Path | str) -> Iterator[sqlite3.Connection]:
+def connect(db_path: Path | str, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
     """Commit on success, roll back on error, and always release the file."""
-    with closing(sqlite3.connect(db_path)) as db:
+    target = Path(db_path).resolve().as_uri() + "?mode=ro" if read_only else db_path
+    with closing(sqlite3.connect(target, uri=read_only)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         with db:

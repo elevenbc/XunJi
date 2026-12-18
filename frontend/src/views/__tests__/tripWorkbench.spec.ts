@@ -9,7 +9,7 @@ import * as api from '@/services/api'
 import { cacheTrip, cachedTrip } from '@/platform/tripSession'
 import { formatTripAsMarkdown } from '@/utils/exportMarkdown'
 import { editDay } from '@/components/workbench/dayEdits'
-import type { TripPlanResponse } from '@/types'
+import type { CopilotResponse, TripPlanResponse } from '@/types'
 
 const chart = vi.hoisted(() => ({
   setOption: vi.fn(), dispatchAction: vi.fn(), on: vi.fn(), dispose: vi.fn(),
@@ -49,6 +49,21 @@ function fixture(): TripPlanResponse {
       edges: [{ source: '0', target: '1', edge_type: 'route', travel_minutes: 20 }],
       categories: [{ name: '景点' }],
     },
+  }
+}
+
+function proposal(): CopilotResponse {
+  const plan = fixture().data!
+  plan.days[0].attractions[1].locked = true
+  return {
+    success: true, reply: '请确认改动', proposed_plan: plan,
+    proposed_graph: { nodes: [{ id: 'locked', name: '景山', category: 0, symbolSize: 25 }], edges: [], categories: [] },
+    diff: {
+      summary: '建议调整 1 天行程，共 1 项改动',
+      changes: [{ day_index: 0, action: 'lock_attraction', description: '景山', before: '未锁定', after: '已锁定' }],
+      budget_before: 660, budget_after: 660, budget_delta: 0, distance_before_km: 3, distance_after_km: 3,
+    },
+    rejected_actions: [],
   }
 }
 
@@ -179,6 +194,81 @@ describe('trip workbench', () => {
     post.mockRejectedValueOnce({ isAxiosError: true, response: { status: 500 } })
     await expect(api.askTrip(payload)).rejects.toBeDefined()
     expect(post).toHaveBeenCalledTimes(3)
+  })
+
+  it.each([404, 405])('uses compatible chat only when copilot returns %i', async status => {
+    const payload = { message: '哪天最累？', trip_plan: fixture().data!, history: [] }
+    const signal = new AbortController().signal
+    const post = vi.spyOn(api.default, 'post')
+      .mockRejectedValueOnce({ isAxiosError: true, response: { status } })
+      .mockResolvedValueOnce({ data: { success: true, reply: '第一天' } })
+    await expect(api.askTripCopilot(payload, signal)).resolves.toMatchObject({ reply: '第一天' })
+    expect(post).toHaveBeenNthCalledWith(1, '/api/chat/copilot', payload, { signal })
+    expect(post).toHaveBeenNthCalledWith(2, '/api/chat', payload, { signal })
+    post.mockRejectedValueOnce({ isAxiosError: true, response: { status: 500 } })
+    await expect(api.askTripCopilot(payload, signal)).rejects.toBeDefined()
+    expect(post).toHaveBeenCalledTimes(3)
+  })
+
+  it('previews a copilot edit, applies the plan and graph together and undoes both', async () => {
+    const { trip, root } = await setup()
+    const response = proposal()
+    const ask = vi.spyOn(api, 'askTripCopilot').mockResolvedValueOnce(response)
+      .mockResolvedValueOnce({ success: true, reply: '已锁定景山', rejected_actions: [] })
+    await root.button('AI 伴游').click()
+    expect(root.content).toContain('寻迹 AI 伴游')
+    const message = '帮我把第 1 天最后一个景点锁起来'
+    await root.button(message).click()
+    expect(ask.mock.calls[0][0]).toMatchObject({ message, trip_plan: fixture().data, history: [] })
+    const card = root.find('section', el => el.props['aria-label'] === '改动预览')
+    expect(card.content).toContain(response.diff!.summary)
+    expect(card.content).toContain('未锁定')
+    expect(card.content).toContain('已锁定')
+    expect(card.content).not.toContain('预算变化')
+    expect(card.content).not.toContain('路程变化')
+    expect(trip.draftPlan).toEqual(fixture().data)
+    expect(trip.canUndo).toBe(false)
+    await card.button('应用到草稿').click()
+    expect(root.content).toContain('已应用到草稿（可随时撤销或点击顶部保存）')
+    expect(trip.draftPlan).toEqual(response.proposed_plan)
+    expect(trip.graphData).toEqual(response.proposed_graph)
+    expect(trip.savedResponse?.data).toEqual(fixture().data)
+    expect(trip.canUndo).toBe(true)
+
+    vi.stubGlobal('document', { activeElement: null })
+    const input = root.find('input', el => el.props['aria-label'] === '向 AI 伴游提问')
+    input.value = '哪些景点锁定了？'
+    input.dispatchEvent(new Event('input'))
+    await nextTick()
+    const form = root.find('form', el => el.content.includes('发送'))
+    await (form.props.onSubmit as (e: Event) => Promise<void>)(new Event('submit'))
+    expect(ask.mock.calls[1][0].history).toEqual([
+      { role: 'user', content: message }, { role: 'assistant', content: response.reply },
+    ])
+    await root.button('关闭').click()
+    await root.button('撤销').click()
+    expect(trip.draftPlan).toEqual(fixture().data)
+    expect(trip.graphData).toEqual(fixture().graph_data)
+    expect(trip.canUndo).toBe(false)
+  })
+
+  it('shows deltas and rejected actions, and invalidates a preview after a draft edit', async () => {
+    const { trip, root } = await setup()
+    const response = proposal()
+    Object.assign(response.diff!, { budget_after: 640, budget_delta: -20, distance_after_km: 1.8 })
+    response.rejected_actions.push('每天至少保留 1 个景点')
+    vi.spyOn(api, 'askTripCopilot').mockResolvedValue(response)
+    await root.button('AI 伴游').click()
+    await root.button('帮我给第 1 天路线做防折返优化').click()
+    expect(root.content).toContain('预算变化 -20 元')
+    expect(root.content).toContain('路程变化 -1.2 公里')
+    expect(root.content).toContain('每天至少保留 1 个景点')
+    await root.button('关闭').click()
+    await root.button('锁定').click()
+    await root.button('AI 伴游').click()
+    expect(root.content).toContain('草稿已变更')
+    expect(root.content).not.toContain('应用到草稿')
+    expect(trip.currentDay?.attractions[0].locked).toBe(true)
   })
 
   it('previews an older revision without mutating the saved version', async () => {

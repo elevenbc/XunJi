@@ -1,12 +1,13 @@
 import { createRenderer, nextTick } from 'vue'
 
 // Minimal host for exercising Vue component events in Vitest's Node environment.
-export class TestElement {
+export class TestElement extends EventTarget {
   parent: TestElement | null = null
   children: TestElement[] = []
   props: Record<string, unknown> = {}
   style = { display: '' }
-  constructor(readonly tag: string, public text = '') {}
+  value = ''
+  constructor(readonly tag: string, public text = '') { super() }
   showModal() { this.props.open = true }
   querySelector() { return null }
   get content(): string { return this.text + this.children.map(c => c.content).join('') }

@@ -104,26 +104,31 @@ def _save_edge(db, city, source, target, relation, weight_delta, evidence_note_i
 
 
 class KnowledgeRepository:
-    def __init__(self, db_path: Path | str | None = None):
+    def __init__(self, db_path: Path | str | None = None, *, read_only: bool = False):
         self.db_path = Path(db_path) if db_path is not None else get_default_db_path()
-        initialize_database(self.db_path)
+        self._read_only = read_only
+        if not read_only:
+            initialize_database(self.db_path)
+
+    def _connect(self):
+        return connect(self.db_path, read_only=self._read_only)
 
     def upsert_note(self, note: dict) -> str:
-        with connect(self.db_path) as db:
+        with self._connect() as db:
             return _save_note(db, note)
 
     def has_note(self, note_id: str) -> bool:
-        with connect(self.db_path) as db:
+        with self._connect() as db:
             return db.execute("SELECT 1 FROM knowledge_notes WHERE note_id=?", (note_id,)).fetchone() is not None
 
     def list_notes(self, city: str, limit: int = 50) -> list[dict]:
-        with connect(self.db_path) as db:
+        with self._connect() as db:
             return [dict(row) for row in db.execute(
                 "SELECT * FROM knowledge_notes WHERE city=? ORDER BY fetched_at DESC LIMIT ?",
                 (normalize_city(city), limit))]
 
     def upsert_poi(self, poi: dict) -> dict:
-        with connect(self.db_path) as db:
+        with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")  # Serialize the read/merge/write across concurrent collectors.
             return _save_poi(db, poi)
 
@@ -138,11 +143,11 @@ class KnowledgeRepository:
             sql += " AND EXISTS (SELECT 1 FROM json_each(tags_json) WHERE value=?)"
             args.append(tag)
         sql += " ORDER BY mention_count DESC, updated_at DESC LIMIT ?"
-        with connect(self.db_path) as db:
+        with self._connect() as db:
             return [_decode(row) for row in db.execute(sql, (*args, limit))]
 
     def delete_poi(self, poi_key: str) -> bool:
-        with connect(self.db_path) as db:
+        with self._connect() as db:
             row = db.execute("DELETE FROM knowledge_pois WHERE poi_key=? RETURNING city", (poi_key,)).fetchone()
             if not row:
                 return False
@@ -153,7 +158,7 @@ class KnowledgeRepository:
 
     def upsert_edge(self, city: str, source_poi_key: str, target_poi_key: str, relation: str, *,
                     weight_delta: float = 1.0, evidence_note_id: str = "", metadata: dict | None = None) -> None:
-        with connect(self.db_path) as db:
+        with self._connect() as db:
             _save_edge(db, city, source_poi_key, target_poi_key, relation, weight_delta, evidence_note_id, metadata)
 
     def list_edges(self, city: str, relation: str | None = None) -> list[dict]:
@@ -162,13 +167,13 @@ class KnowledgeRepository:
         if relation:
             sql += " AND relation=?"
             args.append(relation)
-        with connect(self.db_path) as db:
+        with self._connect() as db:
             return [_decode(row) for row in db.execute(sql + " ORDER BY weight DESC, id", args)]
 
     def save_ingestion(self, city: str, notes: list[dict], pois: list[dict],
                        pairs: list[tuple[str, str, str]]) -> list[dict] | None:
         """Commit a whole extraction, or skip a concurrent duplicate guide import."""
-        with connect(self.db_path) as db:
+        with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if len(notes) == 1 and notes[0]["source_kind"] == "user_import":
                 if db.execute("SELECT 1 FROM knowledge_notes WHERE note_id=?", (notes[0]["note_id"],)).fetchone():
@@ -182,7 +187,7 @@ class KnowledgeRepository:
             return saved
 
     def list_cities_summary(self) -> list[dict]:
-        with connect(self.db_path) as db:
+        with self._connect() as db:
             return [dict(row) for row in db.execute("""
                 SELECT city, SUM(p) AS poi_count, SUM(n) AS note_count, SUM(e) AS edge_count,
                        MAX(latest) AS last_updated
@@ -197,7 +202,7 @@ class KnowledgeRepository:
 
     def get_search_cache(self, city: str, keywords: str, *, now: datetime | None = None) -> dict | None:
         key = _json([normalize_city(city), keywords.strip()])
-        with connect(self.db_path) as db:
+        with self._connect() as db:
             row = db.execute("SELECT * FROM xhs_search_cache WHERE cache_key=?", (key,)).fetchone()
         now = now or datetime.now(timezone.utc)
         if now.tzinfo is None:
@@ -210,7 +215,7 @@ class KnowledgeRepository:
                          ttl_days: int = 14) -> None:
         city, keywords = normalize_city(city), keywords.strip()
         now = datetime.now(timezone.utc)
-        with connect(self.db_path) as db:
+        with self._connect() as db:
             db.execute("""
                 INSERT INTO xhs_search_cache
                     (cache_key, city, keywords, response_text, evidence_json, fetched_at, expires_at)
