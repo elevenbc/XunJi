@@ -1,38 +1,36 @@
 """SQLite 持久化存储实现（可选，需安装 aiosqlite）"""
+import asyncio
+import sqlite3
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List
 
+from ..storage.database import get_default_db_path, initialize_database
 from .base import BaseMemoryStore
 from .data_model import MemoryItem
 
 
 class SqliteMemoryStore(BaseMemoryStore):
-    def __init__(self, db_path: str = "./memory.db") -> None:
-        self.db_path = db_path
+    def __init__(self, db_path: str | Path | None = None) -> None:
+        self.db_path = str(get_default_db_path() if db_path is None else db_path)
+        self._initialized = False
 
     async def init_table(self) -> None:
-        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        if not self._initialized:
+            await asyncio.to_thread(initialize_database, self.db_path)
+            self._initialized = True
+
+    @asynccontextmanager
+    async def _connect(self):
         import aiosqlite
+
+        await self.init_table()
         async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(
-                """
-                CREATE TABLE IF NOT EXISTS user_memory (
-                    user_id TEXT,
-                    memory_id TEXT PRIMARY KEY,
-                    content TEXT,
-                    source TEXT,
-                    weight REAL,
-                    create_time REAL,
-                    last_access_time REAL
-                )
-                """
-            )
-            await db.commit()
+            await db.execute("PRAGMA foreign_keys=ON")
+            yield db
 
     async def save(self, user_id: str, item: MemoryItem) -> None:
-        await self.init_table()
-        import aiosqlite
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             await db.execute(
                 """
                 INSERT OR REPLACE INTO user_memory
@@ -47,13 +45,12 @@ class SqliteMemoryStore(BaseMemoryStore):
             await db.commit()
 
     async def list_all(self, user_id: str) -> List[MemoryItem]:
-        await self.init_table()
-        import aiosqlite
         res: List[MemoryItem] = []
-        async with aiosqlite.connect(self.db_path) as db:
-            db.row_factory = aiosqlite.Row
+        async with self._connect() as db:
+            db.row_factory = sqlite3.Row
             cursor = await db.execute(
-                "SELECT * FROM user_memory WHERE user_id = ?", (user_id,)
+                """SELECT memory_id, content, source, weight, create_time, last_access_time
+                   FROM user_memory WHERE user_id = ?""", (user_id,)
             )
             rows = await cursor.fetchall()
             for r in rows:
@@ -61,9 +58,7 @@ class SqliteMemoryStore(BaseMemoryStore):
         return res
 
     async def delete(self, user_id: str, memory_id: str) -> bool:
-        await self.init_table()
-        import aiosqlite
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cur = await db.execute(
                 "DELETE FROM user_memory WHERE user_id=? AND memory_id=?",
                 (user_id, memory_id),
@@ -72,9 +67,7 @@ class SqliteMemoryStore(BaseMemoryStore):
             return cur.rowcount > 0
 
     async def clear(self, user_id: str) -> None:
-        await self.init_table()
-        import aiosqlite
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             await db.execute(
                 "DELETE FROM user_memory WHERE user_id = ?", (user_id,)
             )

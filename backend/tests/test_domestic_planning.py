@@ -1,8 +1,10 @@
 """国内 P0 回归测试：全程使用固定数据，不调用地图或付费模型。"""
 import asyncio
-import json
+import shutil
 import tempfile
 import unittest
+import uuid
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -14,6 +16,19 @@ from app.models.schemas import Attraction, Budget, DayPlan, TripPlan, TripPlanRe
 from app.services.day_replanner import merge_replanned_day
 from app.services.domestic_trip_service import check_day, match_poi, recalculate_budget
 from app.services.opening_hours import opening_warning, opening_windows
+from app.services.task_manager import TripTaskManager
+from app.storage.trip_repository import TripRepository
+
+
+@contextmanager
+def temporary_storage():
+    # Inherit the temp folder's ACL. Python 3.13's Windows mode 0700 can exclude the test runner.
+    directory = Path(tempfile.gettempdir()) / f"tripstar-{uuid.uuid4().hex}"
+    directory.mkdir()
+    try:
+        yield directory
+    finally:
+        shutil.rmtree(directory)
 
 
 def attraction(name="故宫博物院", **kwargs):
@@ -160,27 +175,26 @@ class ReplanningWorkflowTests(unittest.IsolatedAsyncioTestCase):
 class PersistenceTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         from app.api.routes import trip
-        self.trip = trip
-        self.temp = tempfile.TemporaryDirectory()
-        self.directory = patch.object(trip, "_TASKS_DATA_DIR", Path(self.temp.name))
-        self.tasks = patch.object(trip, "_tasks", {})
-        self.directory.start(); self.tasks.start()
+        temp_dir = self.enterContext(temporary_storage())
+        self.repo = TripRepository(temp_dir / "app.db")
+        self.manager = TripTaskManager(self.repo)
+        self.enterContext(patch.object(trip, "task_manager", self.manager))
+        self.enterContext(patch.object(trip, "DomesticMapClient"))
         self.original = plan()
-        trip._tasks["1234abcd"] = {**trip._create_task_state("1234abcd"), "status": "completed",
-            "result": TripPlanResponse(success=True, plan_id="1234abcd", data=self.original)}
+        self.manager.create_task("1234abcd")
+        self.manager.update_task("1234abcd", status="completed", strict=True,
+            result=TripPlanResponse(success=True, plan_id="1234abcd", data=self.original))
+
         async def checked(day, city, maps):
             result = day.model_copy(deep=True)
             result.schedule_stale = False
             return result
-        self.check = patch.object(trip, "check_day", side_effect=checked)
-        self.check.start()
+        self.enterContext(patch.object(trip, "check_day", side_effect=checked))
         app = FastAPI()
         app.include_router(trip.router, prefix="/api")
-        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
-
-    async def asyncTearDown(self):
-        await self.client.aclose()
-        self.check.stop(); self.tasks.stop(); self.directory.stop(); self.temp.cleanup()
+        self.client = await self.enterAsyncContext(
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+        )
 
     async def test_save_survives_reload_and_rejects_stale_revision(self):
         draft = self.original.model_copy(deep=True)
@@ -189,29 +203,33 @@ class PersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["revision"], 2)
         self.assertEqual(response.json()["data"]["days"][1], self.original.days[1].model_dump(mode="json"))
-        self.trip._tasks.clear()
-        stored = self.trip._get_task("1234abcd")["result"]
+        self.manager._tasks.clear()
+        stored = self.manager.get_task("1234abcd")["result"]
         self.assertEqual(stored["data"]["days"][0]["attractions"][0]["ticket_price"], 12.5)
         conflict = await self.client.put("/api/trip/plans/1234abcd", json={"plan": draft.model_dump(), "expected_revision": 1})
         self.assertEqual(conflict.status_code, 409)
-        self.assertEqual(self.trip._get_task("1234abcd")["result"]["revision"], 2)
+        self.assertEqual(self.manager.get_task("1234abcd")["result"]["revision"], 2)
 
     async def test_invalid_date_change_does_not_overwrite_original(self):
         draft = self.original.model_copy(deep=True)
         draft.days[0].date = "2026-10-22"
         response = await self.client.put("/api/trip/plans/1234abcd", json={"plan": draft.model_dump(), "expected_revision": 1})
         self.assertEqual(response.status_code, 422)
-        self.assertEqual(self.trip._tasks["1234abcd"]["result"].data, self.original)
+        self.assertEqual(self.manager.get_task("1234abcd")["result"]["data"], self.original.model_dump(mode="json"))
 
     async def test_disk_failure_preserves_original(self):
-        with patch.object(self.trip, "_persist_task_state", side_effect=OSError("disk full")):
+        with patch.object(self.repo, "upsert_task", side_effect=OSError("disk full")):
             response = await self.client.put("/api/trip/plans/1234abcd", json={"plan": self.original.model_dump(), "expected_revision": 1})
         self.assertEqual(response.status_code, 500)
-        self.assertEqual(self.trip._tasks["1234abcd"]["result"].revision, 1)
+        self.assertEqual(self.manager.get_task("1234abcd")["result"]["revision"], 1)
 
     async def test_preview_is_not_listed_in_history(self):
-        payload = {"status": "completed", "is_preview": True, "result": {"data": self.original.model_dump()}}
-        self.assertIsNone(self.trip._build_history_item("1234abcd", payload, ""))
+        self.manager.create_task("5678abcd", plan_id="1234abcd", is_preview=True)
+        self.manager.update_task("5678abcd", status="completed", strict=True,
+                                 result={"data": self.original.model_dump()})
+        response = await self.client.get("/api/trip/history")
+        self.assertEqual([item["task_id"] for item in response.json()["items"]], ["1234abcd"])
+        self.assertEqual(len(self.manager.list_revisions("1234abcd")), 1)
 
     async def test_replan_preview_does_not_overwrite_saved_plan(self):
         changed = self.original.model_copy(deep=True)
@@ -224,7 +242,7 @@ class PersistenceTests(unittest.IsolatedAsyncioTestCase):
         status = await self.client.get(f"/api/trip/status/{response.json()['task_id']}")
         self.assertEqual(status.json()["status"], "completed")
         self.assertEqual(status.json()["result"]["data"]["days"][0]["attractions"][0]["name"], "北海公园")
-        self.assertEqual(self.trip._tasks["1234abcd"]["result"].data.days[0].attractions[0].name, "故宫博物院")
+        self.assertEqual(self.manager.get_task("1234abcd")["result"]["data"]["days"][0]["attractions"][0]["name"], "故宫博物院")
 
 
 if __name__ == "__main__":
