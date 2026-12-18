@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { ArrowUp, ArrowDown, Clock3, ExternalLink, GripVertical, Lock, LockOpen, Trash2 } from 'lucide-vue-next'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { ArrowUp, ArrowDown, Clock3, GripVertical, Lock, LockOpen, Trash2 } from 'lucide-vue-next'
 import type { Attraction, TripWarning } from '@/types'
-import { sourceLink, sourceNames, visitTime } from '@/utils/tripDetails'
+import { fetchAttractionPhoto } from '@/services/api'
+import { visitTime } from '@/utils/tripDetails'
+import SourceList from './SourceList.vue'
 import type { DayEdit } from './dayEdits'
 
 const props = defineProps<{
@@ -10,14 +12,47 @@ const props = defineProps<{
   index: number
   count: number
   dayIndex: number
+  city?: string
   active: boolean
   busy: boolean
   warnings?: TripWarning[]
 }>()
 const emit = defineEmits<{ select: []; edit: [edit: DayEdit] }>()
 const alerts = computed(() => props.warnings?.filter(w => w.attraction_index === props.index))
-const sources = computed(() => props.stop.sources?.map(s => ({ ...s, href: sourceLink(s.url, s.kind) })))
 const over = ref(false)
+const card = ref<HTMLElement>()
+const inView = ref(false)
+const photoUrl = ref('')
+const loaded = ref(false)
+let observer: IntersectionObserver | undefined
+
+onMounted(() => {
+  if (!card.value) return
+  if (typeof IntersectionObserver === 'undefined') {
+    inView.value = typeof window !== 'undefined'
+    return
+  }
+  observer = new IntersectionObserver(entries => {
+    if (!entries.some(entry => entry.isIntersecting)) return
+    inView.value = true
+    observer?.disconnect()
+  }, { rootMargin: '160px' })
+  observer.observe(card.value)
+})
+onUnmounted(() => observer?.disconnect())
+watch([inView, () => props.stop.name, () => props.stop.image_url, () => props.city],
+  async ([visible, name, image, city], _, cleanup) => {
+    if (image || !visible) {
+      photoUrl.value = image || ''
+      return
+    }
+    let active = true
+    cleanup(() => { active = false })
+    photoUrl.value = ''
+    const url = await fetchAttractionPhoto(name, city)
+    if (active) photoUrl.value = url
+  }, { immediate: true })
+watch(photoUrl, () => { loaded.value = false })
 
 function updateNumber(type: 'duration' | 'price', event: Event) {
   const input = event.target as HTMLInputElement
@@ -44,7 +79,7 @@ function drop(event: DragEvent) {
 </script>
 
 <template>
-  <article :data-stop="index" :aria-current="active ? 'step' : undefined"
+  <article ref="card" :data-stop="index" :aria-current="active ? 'step' : undefined"
     class="relative cursor-pointer scroll-mt-20 rounded-2xl border bg-(--surface) p-4 shadow-xs sm:p-5"
     :class="active || over ? 'border-teal-600 ring-2 ring-teal-500/20' : 'hover:border-teal-500/60'"
     @click="emit('select')" @dragover.prevent="over = !busy" @dragleave="over = false" @drop.prevent="drop">
@@ -55,25 +90,31 @@ function drop(event: DragEvent) {
       <span class="muted ml-auto cursor-grab p-1 active:cursor-grabbing" :draggable="!busy"
         title="拖动调整顺序" @dragstart="drag"><GripVertical :size="18" /></span>
     </div>
-    <div class="mt-3 flex flex-wrap items-center gap-2">
-      <h3 class="text-lg font-semibold"><button class="text-left">{{ stop.name }}</button></h3>
-      <span v-if="stop.reservation_required" class="rounded-md bg-rose-50 px-2 py-1 text-xs danger dark:bg-rose-950/60"
-        :title="stop.reservation_tips">需预约</span>
-      <Lock v-if="stop.locked" :size="15" class="accent" />
+    <div class="mt-3 flex items-start gap-3">
+      <div class="min-w-0 flex-1">
+        <div class="flex flex-wrap items-center gap-2">
+          <h3 class="text-lg font-semibold"><button class="text-left">{{ stop.name }}</button></h3>
+          <span v-if="stop.reservation_required" class="rounded-md bg-rose-50 px-2 py-1 text-xs danger dark:bg-rose-950/60"
+            :title="stop.reservation_tips">需预约</span>
+          <Lock v-if="stop.locked" :size="15" class="accent" />
+        </div>
+        <p v-if="stop.address" class="muted text-xs">{{ stop.address }}</p>
+        <p v-if="stop.description" class="mt-2 text-[13px]">{{ stop.description }}</p>
+      </div>
+      <img v-if="photoUrl" v-show="loaded" :key="photoUrl" :src="photoUrl" :alt="stop.name"
+        class="h-20 w-24 shrink-0 rounded-xl object-cover sm:h-22 sm:w-28" referrerpolicy="no-referrer"
+        @load="loaded = true" @error="photoUrl = ''" />
     </div>
-    <p v-if="stop.address" class="muted text-xs">{{ stop.address }}</p>
-    <p v-if="stop.description" class="mt-2 text-[13px]">{{ stop.description }}</p>
     <p class="muted mt-2 text-xs leading-5">高德 · {{ stop.opening_hours?.weekly_text || '开放时间待核实' }}</p>
     <p v-if="stop.reservation_tips" class="mt-1 text-[13px] accent">预约提示 · {{ stop.reservation_tips }}</p>
     <p v-for="(w, n) in alerts" :key="n" class="warning mt-2">{{ w.message }}</p>
-    <div v-if="sources?.length" class="mt-3 flex flex-wrap items-center gap-2 text-xs">
-      <span class="muted">来源</span>
-      <template v-for="(source, n) in sources" :key="n">
-        <a v-if="source.href" class="badge hover:underline" :href="source.href" :title="source.title"
-          target="_blank" rel="noopener noreferrer" @click.stop>{{ sourceNames[source.kind] }}<ExternalLink :size="11" /></a>
-        <span v-else class="badge" :title="source.title">{{ sourceNames[source.kind] }}</span>
-      </template>
+    <div v-if="stop.sources?.length" class="mt-3 rounded-xl bg-(--canvas) p-3">
+      <h4 class="text-xs font-semibold">推荐依据与出处</h4>
+      <SourceList :sources="stop.sources" />
     </div>
+    <p v-else class="muted mt-3 rounded-lg bg-(--canvas) px-3 py-2 text-xs leading-relaxed">
+      暂无外部原帖引用 · 可点击上方「检查当天安排」补全高德核验，或在「攻略知识库」导入小红书笔记
+    </p>
     <fieldset :disabled="busy" class="mt-4 flex flex-wrap items-center gap-2 border-t pt-3 text-xs muted" @click.stop>
       <label class="flex items-center gap-1">游览
         <input type="number" min="1" max="1440" required class="field min-h-9 w-[4.5rem] px-1.5 py-1"

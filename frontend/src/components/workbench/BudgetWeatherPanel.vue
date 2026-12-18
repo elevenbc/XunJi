@@ -1,14 +1,22 @@
 <script setup lang="ts">
 import { computed, watch } from 'vue'
-import { CloudSun, Compass, Wallet } from 'lucide-vue-next'
+import { CloudSun, Compass, Lightbulb, Ticket, TrainFront, Utensils, Wallet } from 'lucide-vue-next'
 import { useTripStore } from '@/stores/trip'
-import { budgetItems } from '@/utils/tripDetails'
+import { budgetItems, parseTravelSuggestions } from '@/utils/tripDetails'
 import { useChart } from './useChart'
 
 const trip = useTripStore()
 const plan = computed(() => trip.draftPlan)
 const budget = computed(() => plan.value?.budget)
 const items = computed(() => budget.value ? budgetItems(budget.value) : [])
+const suggestions = computed(() => parseTravelSuggestions(plan.value?.overall_suggestions || ''))
+const tipStyles = {
+  booking: { icon: Ticket, color: 'bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300' },
+  transport: { icon: TrainFront, color: 'bg-sky-50 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300' },
+  dining_stay: { icon: Utensils, color: 'bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300' },
+  weather_gear: { icon: CloudSun, color: 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300' },
+  tips: { icon: Lightbulb, color: 'bg-(--tint) text-(--accent)' },
+}
 const { container, failed, draw } = useChart(() => ({
   tooltip: { trigger: 'item', renderMode: 'richText', formatter: '{b} · ¥{c} ({d}%)', confine: true },
   series: [{
@@ -57,9 +65,19 @@ watch(items, draw)
       </div>
       <p v-if="!plan.weather_info.length" class="muted">暂无预报，临行前请再次确认天气。</p>
     </div>
-    <div v-if="plan.overall_suggestions">
+    <div v-if="suggestions.length">
       <h2 class="heading mb-3"><Compass />出行建议</h2>
-      <p class="whitespace-pre-line muted">{{ plan.overall_suggestions }}</p>
+      <ol class="grid gap-3 xl:grid-cols-2">
+        <li v-for="(tip, i) in suggestions" :key="tip.text" class="min-w-0 space-y-2 rounded-xl border p-3">
+          <div class="flex items-center justify-between">
+            <span class="badge" :class="tipStyles[tip.category].color">
+              <component :is="tipStyles[tip.category].icon" :size="14" />{{ tip.label }}
+            </span>
+            <span class="muted rounded-full bg-(--canvas) px-2 py-0.5 text-xs tabular-nums">{{ String(i + 1).padStart(2, '0') }}</span>
+          </div>
+          <p class="text-[13px] leading-relaxed wrap-anywhere">{{ tip.text }}</p>
+        </li>
+      </ol>
     </div>
   </section>
 </template>

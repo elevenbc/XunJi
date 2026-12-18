@@ -3,14 +3,34 @@ import { computed, ref, watch } from 'vue'
 import { ArrowDown, BedDouble, CalendarDays, CloudSun, ListChecks, Sparkles, TrainFront, Utensils } from 'lucide-vue-next'
 import { useTripStore } from '@/stores/trip'
 import { errorMessage } from '@/services/errors'
-import { mealNames } from '@/utils/tripDetails'
+import { mealNames, resolveDayEndpoints, sourceLink } from '@/utils/tripDetails'
 import AttractionCard from './AttractionCard.vue'
+import SourceList from './SourceList.vue'
 import { editDay } from './dayEdits'
 
 const props = defineProps<{ visible: boolean }>()
 const trip = useTripStore()
 const day = computed(() => trip.currentDay)
 const index = computed(() => trip.selectedDayIndex)
+const endpoints = computed(() => trip.draftPlan && resolveDayEndpoints(trip.draftPlan, index.value))
+const start = computed(() => endpoints.value?.startAnchor)
+const stay = computed(() => day.value?.hotel?.name || day.value?.accommodation)
+const daySources = computed(() => {
+  const sources = day.value?.attractions.flatMap(stop => stop.sources ?? []) ?? []
+  return Array.from(new Map(sources.map(source => {
+    const href = sourceLink(source.url, source.kind)
+    return [source.kind + ':' + (href || source.title.trim()), source]
+  })).values())
+})
+const summary = computed(() => {
+  const counts = { xhs: 0, amap: 0, note: 0 }
+  for (const source of daySources.value) counts[source.kind]++
+  return [
+    counts.xhs && counts.xhs + ' 篇小红书笔记',
+    counts.amap && counts.amap + ' 处高德核验',
+    counts.note && counts.note + ' 篇导入攻略',
+  ].filter(Boolean).join(' · ')
+})
 const forecast = computed(() => {
   const matches = trip.draftPlan?.weather_info.filter(w => w.date === day.value?.date)
   const city = day.value?.city || trip.draftPlan?.city
@@ -86,6 +106,12 @@ async function run(replan: boolean) {
         </div>
         <p v-if="day.transfer_info" class="accent">{{ day.transfer_info }}</p>
         <p v-if="day.description" class="muted text-[13px]">{{ day.description }}</p>
+        <details v-if="daySources.length" :key="index" class="rounded-xl bg-(--canvas) px-3 py-2 text-xs">
+          <summary class="cursor-pointer leading-6">
+            <strong class="accent mr-2">当日依据汇总</strong>引用依据：{{ summary }}
+          </summary>
+          <SourceList :sources="daySources" />
+        </details>
         <div class="flex flex-wrap items-center gap-2">
           <label class="flex items-center gap-2 text-[13px]">出发
             <input type="time" class="field w-auto px-2" :disabled="trip.busy" :value="day.start_time || '09:00'"
@@ -116,13 +142,39 @@ async function run(replan: boolean) {
       </div>
 
       <ol>
+        <li aria-label="当日起点">
+          <div class="flex items-center gap-3 rounded-xl border bg-(--surface) px-4 py-3">
+            <span class="grid size-8 shrink-0 place-items-center rounded-full bg-[#059669] font-bold text-white">起</span>
+            <div>
+              <strong class="mr-2 text-emerald-700 tabular-nums dark:text-emerald-300">{{ day.start_time || '09:00' }} 出发</strong>
+              {{ start?.label || '起点待定' }}
+              <p v-if="start?.address" class="muted mt-1 text-xs">{{ start.address }}</p>
+            </div>
+          </div>
+          <div v-if="day.attractions.length" class="muted ml-8 flex items-center gap-2 border-l border-dashed border-emerald-500 py-3 pl-4 text-xs">
+            <ArrowDown :size="14" />出发前往第 1 站
+          </div>
+        </li>
         <li v-for="(stop, i) in day.attractions" :key="index + ':' + i + ':' + stop.name">
           <div v-if="i" class="ml-8 flex items-center gap-2 border-l border-dashed border-teal-500/60 py-3 pl-4 text-xs muted">
             <ArrowDown :size="14" />{{ stop.travel_minutes != null ? '路程 ' + stop.travel_minutes + ' 分钟' : '路程待核实' }}
           </div>
-          <AttractionCard :stop="stop" :index="i" :day-index="index" :count="day.attractions.length" :busy="trip.busy"
+          <AttractionCard :stop="stop" :city="day.city || trip.draftPlan?.city" :index="i" :day-index="index" :count="day.attractions.length" :busy="trip.busy"
             :active="trip.selectedAttractionKey === index + ':' + i" :warnings="day.warnings"
             @select="trip.selectAttraction(index, i)" @edit="editDay(trip, $event)" />
+        </li>
+        <li aria-label="当日终点">
+          <div class="muted ml-8 flex items-center gap-2 border-l border-dashed border-indigo-400 py-3 pl-4 text-xs">
+            <ArrowDown :size="14" />结束当日游览
+          </div>
+          <div class="flex items-center gap-3 rounded-xl border bg-(--surface) px-4 py-3">
+            <span class="grid size-8 shrink-0 place-items-center rounded-full bg-[#4f46e5] font-bold text-white">终</span>
+            <div>
+              <strong class="mr-2 text-indigo-700 dark:text-indigo-300">{{ stay ? '返程入住' : '当日结束点' }}</strong>
+              {{ stay || endpoints?.endAnchor?.label }}
+              <p v-if="day.hotel?.address" class="muted mt-1 text-xs">{{ day.hotel.address }}</p>
+            </div>
+          </div>
         </li>
       </ol>
       <div class="mt-4 grid gap-3 sm:grid-cols-2">

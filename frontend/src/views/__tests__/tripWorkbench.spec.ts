@@ -8,6 +8,7 @@ import { useTripStore } from '@/stores/trip'
 import * as api from '@/services/api'
 import { cacheTrip, cachedTrip } from '@/platform/tripSession'
 import { formatTripAsMarkdown } from '@/utils/exportMarkdown'
+import { parseTravelSuggestions, resolveDayEndpoints } from '@/utils/tripDetails'
 import { editDay } from '@/components/workbench/dayEdits'
 import type { CopilotResponse, TripPlanResponse } from '@/types'
 
@@ -76,7 +77,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-async function setup(preload = true, key = '') {
+async function setup(preload = true, key = '', response = fixture()) {
   vi.spyOn(api, 'getRuntimeMapJsKey').mockReturnValue(key)
   vi.spyOn(api, 'listPlanRevisions').mockResolvedValue([
     { plan_id: 'p', revision: 1, change_summary: '初始版本', created_at: '2026-05-10' },
@@ -89,11 +90,54 @@ async function setup(preload = true, key = '') {
   const pinia = createPinia()
   const app = renderer.createApp(TripWorkbenchView).use(pinia).use(router)
   const trip = useTripStore(pinia)
-  if (preload) trip.setTripResponse(fixture())
+  if (preload) trip.setTripResponse(response)
   app.mount(root)
   unmount = () => app.unmount()
   await nextTick()
   return { trip, root, router }
+}
+
+function hotel(name: string, longitude: number) {
+  return { name, address: '东城区', location: { longitude, latitude: 39 }, price_range: '', rating: '', distance: '', type: '' }
+}
+
+function mockRoutes() {
+  const lines: object[] = []
+  const pins = new Map<string, () => void>()
+  const setFitView = vi.fn()
+  const panTo = vi.fn()
+  const popup = vi.fn()
+  const windows: string[] = []
+  class Element {
+    style = {}
+    textContent = ''
+    append(...nodes: (Element | string)[]) {
+      this.textContent += nodes.map(n => typeof n === 'string' ? n : n.textContent).join('')
+    }
+  }
+  vi.stubGlobal('document', { createElement: () => new Element() })
+  loadMap.mockResolvedValue({
+    Map: class {
+      panTo = panTo
+      clearMap() { lines.length = 0; pins.clear() }
+      add = vi.fn()
+      destroy = vi.fn()
+      setFitView = setFitView
+    },
+    Marker: class {
+      label: string
+      constructor({ content }: { content: Element }) { this.label = content.textContent }
+      on(_: string, click: () => void) { pins.set(this.label, click) }
+    },
+    Pixel: class {},
+    Polyline: class { constructor(options: object) { lines.push(options) } },
+    InfoWindow: class {
+      constructor({ content }: { content: Element }) { windows.push(content.textContent) }
+      open = popup
+      close = vi.fn()
+    },
+  })
+  return { lines, pins, setFitView, panTo, popup, windows }
 }
 
 describe('trip workbench', () => {
@@ -154,33 +198,153 @@ describe('trip workbench', () => {
   })
 
   it('pans and opens a popup for timeline selections and follows AMap marker clicks', async () => {
-    const panTo = vi.fn()
-    const popup = vi.fn()
-    const clicks: (() => void)[] = []
-    vi.stubGlobal('document', { createElement: () => ({ style: {}, append: vi.fn() }) })
-    loadMap.mockResolvedValue({
-      Map: class {
-        panTo = panTo
-        clearMap = vi.fn()
-        add = vi.fn()
-        destroy = vi.fn()
-        setFitView = vi.fn()
-      },
-      Marker: class { on(_: string, click: () => void) { clicks.push(click) } },
-      Pixel: class {},
-      Polyline: class {},
-      InfoWindow: class { open = popup; close = vi.fn() },
-    })
+    const { panTo, popup, pins } = mockRoutes()
     const { root, trip } = await setup(true, 'test-key')
     await vi.dynamicImportSettled()
     expect(loadMap).toHaveBeenCalledWith({ key: 'test-key', version: '2.0' })
     await root.find('article', el => el.content.includes('景山')).click()
     expect(panTo).toHaveBeenCalledWith([117, 39])
     expect(popup).toHaveBeenCalledWith(expect.anything(), [117, 39])
-    clicks[0]()
+    pins.get('起·1')!()
     await nextTick()
     expect(trip.selectedAttractionKey).toBe('0:0')
     expect(root.find('article', el => el.props['aria-current'] === 'step').content).toContain('故宫')
+  })
+
+  it('joins colored daily paths across cities and opens a day from the legend', async () => {
+    const { lines, pins } = mockRoutes()
+    const response = fixture()
+    const [first, second] = response.data!.days
+    first.attractions.push({ ...first.attractions[0], name: '待核实', location: { longitude: 0, latitude: 0 } })
+    second.hotel = hotel('城墙酒店', 119)
+    const { root, trip } = await setup(true, 'test-key', response)
+    await vi.dynamicImportSettled()
+    await root.button('全程路线').click()
+    expect(lines).toEqual([
+      expect.objectContaining({ strokeColor: '#0d9488', strokeStyle: 'solid', showDir: true,
+        strokeWeight: 5, strokeOpacity: 0.88, path: [[116, 39], [117, 39]] }),
+      expect.objectContaining({ strokeColor: '#64748b', strokeStyle: 'dashed', strokeWeight: 3,
+        strokeOpacity: 0.65, path: [[117, 39], [119, 39]] }),
+      expect.objectContaining({ strokeColor: '#4f46e5', showDir: true, path: [[119, 39], [118, 39], [119, 39]] }),
+    ])
+    expect([...pins.keys()]).toEqual(['D1·1', 'D1·2', 'D2·1', 'D2·起/终'])
+    const legend = root.find('nav', el => el.props['aria-label'] === '全程路线图例')
+    expect(legend.content).toContain('跨日衔接')
+    await legend.find('button', el => el.content.includes('西安')).click()
+    expect(trip.selectedDayIndex).toBe(1)
+    expect(trip.selectedAttractionKey).toBeNull()
+    expect(root.button('当天路线').props['aria-pressed']).toBe(true)
+  })
+
+  it('fits the hotel loop, toggles both dashed legs, and shows timeline endpoints', async () => {
+    const { lines, pins, setFitView, windows } = mockRoutes()
+    const response = fixture()
+    const first = response.data!.days[0]
+    first.hotel = hotel('故宫酒店', 115)
+    first.start_time = '08:15'
+    const { root } = await setup(true, 'test-key', response)
+    await vi.dynamicImportSettled()
+    expect(lines).toEqual([
+      expect.objectContaining({ strokeStyle: 'dashed', strokeColor: '#10b981', showDir: true, path: [[115, 39], [116, 39]] }),
+      expect.objectContaining({ strokeStyle: 'solid', strokeColor: '#0d9488', path: [[116, 39], [117, 39]] }),
+      expect.objectContaining({ strokeStyle: 'dashed', strokeColor: '#6366f1', showDir: true, path: [[117, 39], [115, 39]] }),
+    ])
+    expect(setFitView.mock.calls[0][0]).toHaveLength(3)
+    pins.get('起/终')!()
+    expect(windows[0]).toContain('当日起点 · 故宫酒店 (08:15 出发)')
+    const start = root.find('li', el => el.props['aria-label'] === '当日起点')
+    expect(start.content).toContain('08:15 出发')
+    expect(start.content).toContain('故宫酒店')
+    expect(root.find('li', el => el.props['aria-label'] === '当日终点').content).toContain('返程入住')
+    expect(root.find('ol', el => el.props['aria-label'] === '当日路线').content).toContain('终点：')
+    await root.button('含酒店起终点').click()
+    expect([...pins.keys()]).toEqual(['起·1', '终·2'])
+    expect(lines).toHaveLength(1)
+  })
+
+  it('starts at the previous hotel only in the same city and ignores invalid hotel coordinates', async () => {
+    const { pins, lines } = mockRoutes()
+    const response = fixture()
+    const plan = response.data!
+    const [first, second] = plan.days
+    first.hotel = hotel('老城酒店', 115)
+    second.hotel = hotel('新城酒店', 0)
+    expect(resolveDayEndpoints(plan, 1).startAnchor).toMatchObject({ kind: 'stop', label: '西安城墙' })
+    second.hotel = hotel('新城酒店', 119)
+    expect(resolveDayEndpoints(plan, 1).startAnchor?.label).toBe('新城酒店')
+    second.city = first.city
+    const { trip } = await setup(true, 'test-key', response)
+    await vi.dynamicImportSettled()
+    trip.selectAttraction(1, null)
+    await nextTick()
+    expect([...pins.keys()]).toEqual(['1', '起', '终'])
+    expect(lines).toMatchObject([{ path: [[115, 39], [118, 39]] }, { path: [[118, 39], [119, 39]] }])
+  })
+
+  it('splits long paragraphs and list markers into deduplicated suggestion cards', async () => {
+    const dense = '提前预约博物馆，携带身份证并按时段入场。早高峰可选择地铁，减少在路上等待的时间；酒店尽量选在商圈附近，晚上找餐厅会更方便。早晚温差较大，记得准备一件轻便外套和舒适的鞋。保管好随身物品，贵重物品尽量随身携带。'
+    const tips = parseTravelSuggestions(dense)
+    expect(tips.map(t => t.category)).toEqual(['booking', 'transport', 'dining_stay', 'weather_gear', 'tips'])
+    expect(parseTravelSuggestions(' 1. 预约  2. 地铁\n1、酒店\n①雨伞 ②拍照\n- 拍照\n• 步行 1.5 公里 ')
+      .map(t => t.text)).toEqual(['预约', '地铁', '酒店', '雨伞', '拍照', '步行 1.5 公里'])
+    const response = fixture()
+    response.data!.overall_suggestions = dense
+    const { root } = await setup(true, '', response)
+    await root.button('预算与天气').click()
+    await vi.dynamicImportSettled()
+    for (const tip of tips) {
+      expect(root.find('li', el => el.content.includes(tip.label)).content).toContain(tip.text)
+    }
+  })
+
+  it('shows source titles in cards and popups, and deduplicates the day summary with safe links', async () => {
+    const { pins, windows } = mockRoutes()
+    const response = fixture()
+    const [first, second] = response.data!.days[0].attractions
+    const post = { kind: 'xhs' as const, title: '《北京三天两晚攻略》', url: 'https://www.xiaohongshu.com/explore/abc', fetched_at: '2026-06-01T12:00:00' }
+    first.sources = [post, { ...post, kind: 'amap', title: '开放时间核验', url: 'https://www.amap.com/detail/1' }]
+    second.sources = [post, { ...post, kind: 'note', title: '本地笔记', url: 'javascript:alert(1)' }]
+    const { root } = await setup(true, 'test-key', response)
+    await vi.dynamicImportSettled()
+    const card = root.find('article', el => el.props['data-stop'] === 0)
+    for (const value of ['推荐依据与出处', '小红书', post.title, '高德核验', '开放时间核验', '2026-06-01']) {
+      expect(card.content).toContain(value)
+    }
+    const summary = root.find('details', el => el.content.includes('当日依据汇总'))
+    expect(summary.content).toContain('1 篇小红书笔记 · 1 处高德核验 · 1 篇导入攻略')
+    expect(summary.find('a', el => el.content.includes('查看原帖')).props.href).toBe(post.url)
+    expect(() => summary.find('a', el => el.props.title === '本地笔记')).toThrow()
+    pins.get('起·1')!()
+    await nextTick()
+    expect(windows[0]).toContain('09:00 - 10:30')
+    expect(windows[0]).toContain('来源：小红书 · ' + post.title)
+  })
+
+  it('shows a supplied thumbnail only after loading and removes failed images', async () => {
+    const response = fixture()
+    const [first, second] = response.data!.days[0].attractions
+    first.image_url = 'https://example.com/gugong.jpg'
+    second.image_url = 'https://example.com/missing.jpg'
+    const { root } = await setup(true, '', response)
+    const photo = root.find('img', el => el.props.src === first.image_url)
+    const missing = root.find('img', el => el.props.src === second.image_url)
+    expect(photo.style.display).toBe('none')
+    const load = photo.props.onLoad as () => void
+    const fail = missing.props.onError as () => void
+    load()
+    fail()
+    await nextTick()
+    expect(photo.style.display).not.toBe('none')
+    expect(missing.parent).toBeNull()
+  })
+
+  it('shares pending photo requests and caches an empty result on failure', async () => {
+    const get = vi.spyOn(api.default, 'get').mockRejectedValueOnce(new Error('offline'))
+    const pending = api.fetchAttractionPhoto('北海公园', '北京')
+    expect(api.fetchAttractionPhoto(' 北海公园 ')).toBe(pending)
+    await expect(pending).resolves.toBe('')
+    await expect(api.fetchAttractionPhoto('北海公园')).resolves.toBe('')
+    expect(get).toHaveBeenCalledTimes(1)
   })
 
   it('sends the draft to chat and only retries a missing route on the compatible endpoint', async () => {

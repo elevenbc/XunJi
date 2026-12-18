@@ -4,7 +4,8 @@ import { MapPin, Settings2 } from 'lucide-vue-next'
 import { getRuntimeMapJsKey, RUNTIME_SETTINGS_UPDATED_EVENT } from '@/services/api'
 import { useThemeStore } from '@/stores/theme'
 import { useTripStore } from '@/stores/trip'
-import { visitTime } from '@/utils/tripDetails'
+import type { SourceReference } from '@/types'
+import { resolveDayEndpoints, sourceNames, stopPosition, visitTime, type Position } from '@/utils/tripDetails'
 
 defineEmits<{ 'open-settings': [] }>()
 const trip = useTripStore()
@@ -15,15 +16,47 @@ const canvas = ref<HTMLDivElement>()
 const key = ref(getRuntimeMapJsKey())
 const failed = ref(false)
 const loading = ref(false)
-const stops = computed(() => trip.draftPlan?.days.flatMap((day, d) => {
-  if (!all.value && d !== trip.selectedDayIndex) return []
-  return day.attractions.map((stop, i) => {
-    const { longitude: lng, latitude: lat } = stop.location ?? {}
-    const valid = Number.isFinite(lng) && Number.isFinite(lat) && Math.abs(lng) <= 180 && Math.abs(lat) <= 90 && (lng || lat)
-    return { stop, d, i, id: d + ':' + i, position: valid ? [lng, lat] : null }
+const DAY_COLORS = ['#0d9488', '#4f46e5', '#d97706', '#e11d48', '#7c3aed', '#0284c7']
+const includeHotels = ref(true)
+const routes = computed(() => {
+  const plan = trip.draftPlan
+  if (!plan) return []
+  return plan.days.flatMap((day, d) => {
+    if (!all.value && d !== trip.selectedDayIndex) return []
+    const { startAnchor, endAnchor } = resolveDayEndpoints(plan, d)
+    const start = includeHotels.value && startAnchor?.kind === 'hotel' ? startAnchor : null
+    const end = includeHotels.value && endAnchor?.kind === 'hotel' ? endAnchor : null
+    const shared = !!(start && end && start.position[0] === end.position[0] && start.position[1] === end.position[1])
+    const stops = day.attractions.map((stop, i) => ({
+      stop, d, i, id: d + ':' + i, position: stopPosition(stop.location),
+    }))
+    const points = stops.filter((p): p is typeof p & { position: Position } => p.position !== null)
+    const path = points.map(p => p.position)
+    const fullPath = [...(start ? [start.position] : []), ...path, ...(end ? [end.position] : [])]
+    return [{
+      d, day, stops, points, path, fullPath, start, end, shared,
+      hasHotel: startAnchor?.kind === 'hotel' || endAnchor?.kind === 'hotel',
+      color: DAY_COLORS[d % DAY_COLORS.length], city: day.city || plan.city,
+    }]
   })
-}) ?? [])
-const points = computed(() => stops.value.filter(s => s.position !== null))
+})
+type Route = typeof routes.value[number]
+const stops = computed(() => routes.value.flatMap(r => r.stops))
+const pointCount = computed(() => routes.value.reduce((sum, r) =>
+  sum + r.points.length + Number(!!r.start) + Number(!!r.end && !r.shared), 0))
+const chain = computed(() => {
+  const route = routes.value[0]
+  if (!route || all.value) return []
+  const labels = route.stops.map(s => s.stop.name)
+  if (route.start) labels.unshift(route.start.label)
+  if (route.end) labels.push(route.end.label)
+  return labels
+})
+
+function selectDay(d: number) {
+  trip.selectAttraction(d, null)
+  all.value = false
+}
 
 // The loader has no instance typings. Keep the small API surface here and out of reactive state.
 interface MapInstance {
@@ -51,48 +84,106 @@ let popup: Popup | undefined
 let generation = 0
 const pins = new Map<string, HTMLElement>()
 
-function focus() {
+function showPopup(position: Position, heading: string, detail: string, source?: SourceReference) {
   if (!map) return
+  popup?.close()
+  const content = document.createElement('div')
+  content.className = 'w-max max-w-60 whitespace-normal rounded-xl border bg-(--surface) p-3 text-sm text-(--ink) shadow-lg'
+  const title = document.createElement('strong')
+  title.textContent = heading
+  const description = document.createElement('p')
+  description.className = 'muted mt-1 text-xs'
+  description.textContent = detail
+  content.append(title, description)
+  if (source) {
+    const evidence = document.createElement('p')
+    evidence.className = 'mt-2 border-t pt-2 text-xs leading-relaxed'
+    const badge = document.createElement('span')
+    badge.className = 'badge'
+    badge.textContent = '来源：' + sourceNames[source.kind]
+    evidence.append(badge, ' · ' + source.title)
+    content.append(evidence)
+  }
+  popup = new sdk.InfoWindow({ isCustom: true, content, offset: new sdk.Pixel(0, -22), autoMove: false })
+  map.panTo(position)
+  popup.open(map, position)
+}
+
+function focus() {
   const selected = trip.selectedAttractionKey
   popup?.close()
-  for (const [id, pin] of pins) pin.style.backgroundColor = selected === id ? '#ea580c' : '#0f766e'
-  const match = points.value.find(p => p.id === selected)
+  for (const [id, pin] of pins) pin.style.outline = selected === id ? '3px solid #ea580c' : ''
+  const match = stops.value.find(p => p.id === selected)
   if (!match?.position) return
-  const content = document.createElement('div')
-  content.className = 'max-w-56 rounded-xl border bg-(--surface) p-3 text-sm text-(--ink) shadow-lg'
-  const title = document.createElement('strong')
-  title.textContent = 'Day ' + (match.d + 1) + ' · ' + match.stop.name
-  const detail = document.createElement('p')
-  detail.textContent = visitTime(match.stop) || match.stop.address
-  content.append(title, detail)
-  popup = new sdk.InfoWindow({ isCustom: true, content, offset: new sdk.Pixel(0, -22), autoMove: false })
-  map.panTo(match.position)
-  popup.open(map, match.position)
+  showPopup(match.position, 'Day ' + (match.d + 1) + ' · ' + match.stop.name,
+    visitTime(match.stop) || match.stop.address || '时间待核实', match.stop.sources?.[0])
+}
+
+function makeMarker(position: Position, label: string, color: string, onClick: () => void, id?: string) {
+  const pin = document.createElement('div')
+  pin.className = 'grid h-8 min-w-8 w-max cursor-pointer place-items-center whitespace-nowrap rounded-full border-2 border-white px-2 text-xs font-bold text-white shadow-md'
+  pin.style.background = color
+  pin.textContent = label
+  if (id) pins.set(id, pin)
+  const marker = new sdk.Marker({ position, content: pin, anchor: 'center' })
+  marker.on('click', onClick)
+  return marker
+}
+
+function routeMarkers(route: Route) {
+  const { d, day, color, start, end, shared, points } = route
+  const prefix = all.value ? 'D' + (d + 1) + '·' : ''
+  const markers = points.map(({ id, i, position }, n) => {
+    let label = prefix + (i + 1)
+    if (!all.value && !start && n === 0) label = '起·' + (i + 1)
+    else if (!all.value && !end && n === points.length - 1 && n > 0) label = '终·' + (i + 1)
+    return makeMarker(position, label, all.value ? color : '#0d9488', () => {
+      if (trip.selectedAttractionKey === id) focus()
+      else trip.selectAttraction(d, i)
+    }, id)
+  })
+  if (start) {
+    const background = shared ? 'linear-gradient(110deg,#059669 48%,#4f46e5 52%)' : '#059669'
+    markers.push(makeMarker(start.position, prefix + (shared ? '起/终' : '起'), all.value ? color : background,
+      () => showPopup(start.position, '当日起点 · ' + start.label + ' (' + (day.start_time || '09:00') + ' 出发)',
+        shared ? '当日终点 · ' + end?.label : start.address)))
+  }
+  if (end && !shared) {
+    markers.push(makeMarker(end.position, prefix + '终', all.value ? color : '#4f46e5',
+      () => showPopup(end.position, '当日终点 · ' + end.label, end.address)))
+  }
+  return markers
+}
+
+function line(path: Position[], strokeColor: string, kind: 'sightseeing' | 'hotel' | 'transfer' = 'sightseeing') {
+  if (path.length < 2) return
+  const transfer = kind === 'transfer'
+  map?.add(new sdk.Polyline({
+    path, strokeColor, strokeStyle: kind === 'sightseeing' ? 'solid' : 'dashed', showDir: !transfer,
+    strokeWeight: transfer ? 3 : 5, strokeOpacity: transfer ? 0.65 : 0.88, lineJoin: 'round',
+  }))
 }
 
 function draw() {
   if (!map) return
   map.clearMap()
   pins.clear()
-  const markers = points.value.map(({ id, d, i, position }, n) => {
-    const pin = document.createElement('div')
-    pin.className = 'grid size-8 cursor-pointer place-items-center rounded-full border-2 border-white text-sm font-bold text-white shadow-md'
-    pin.textContent = String(all.value ? n + 1 : i + 1)
-    pins.set(id, pin)
-    const marker = new sdk.Marker({ position, content: pin, offset: new sdk.Pixel(-16, -16) })
-    marker.on('click', () => {
-      if (trip.selectedAttractionKey === id) focus()
-      else trip.selectAttraction(d, i)
-    })
-    return marker
-  })
+  const markers = routes.value.flatMap(routeMarkers)
+  let previous: Position | undefined
+  for (const { start, end, path, fullPath, color } of routes.value) {
+    if (all.value && fullPath.length) {
+      if (previous) line([previous, fullPath[0]], '#64748b', 'transfer')
+      line(fullPath, color)
+      previous = fullPath[fullPath.length - 1]
+    } else if (path.length) {
+      if (start) line([start.position, path[0]], '#10b981', 'hotel')
+      line(path, '#0d9488')
+      if (end) line([path[path.length - 1], end.position], '#6366f1', 'hotel')
+    }
+  }
   if (markers.length) {
     map.add(markers)
-    if (!all.value && markers.length > 1) {
-      map.add(new sdk.Polyline({ path: points.value.map(p => p.position), strokeColor: '#0d9488',
-        strokeWeight: 5, strokeOpacity: 0.85, showDir: true, lineJoin: 'round' }))
-    }
-    map.setFitView(markers, true, [90, 44, 48, 44], 15)
+    map.setFitView(markers, true, [90, 52, 48, 52], 15)
   }
   focus()
 }
@@ -132,7 +223,7 @@ async function initialize() {
 }
 
 watch(style, value => map?.setMapStyle(value))
-watch([points, () => trip.selectedAttractionKey], ([next], [previous]) => {
+watch([routes, () => trip.selectedAttractionKey], ([next], [previous]) => {
   if (next !== previous) draw()
   else focus()
 }, { flush: 'post' })
@@ -147,15 +238,32 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section class="flex h-full min-h-0 flex-col gap-3">
-    <div class="flex flex-wrap items-center gap-2">
+  <section class="flex h-full min-h-0 flex-col gap-3 overflow-y-auto">
+    <div class="flex shrink-0 flex-wrap items-center gap-2">
       <button class="chip" :aria-pressed="!all" @click="all = false">当天路线</button>
-      <button class="chip" :aria-pressed="all" @click="all = true">全程景点</button>
-      <span class="ml-auto text-xs muted">{{ all ? '全程' : 'Day ' + (trip.selectedDayIndex + 1) }} · {{ points.length }} 个坐标</span>
+      <button class="chip" :aria-pressed="all" @click="all = true; trip.selectAttraction(trip.selectedDayIndex, null)">全程路线</button>
+      <button v-if="!all && routes[0]?.hasHotel" class="chip" :aria-pressed="includeHotels"
+        @click="includeHotels = !includeHotels">含酒店起终点</button>
+      <span class="ml-auto text-xs muted">{{ all ? '全程' : 'Day ' + (trip.selectedDayIndex + 1) }} · {{ pointCount }} 个坐标</span>
     </div>
+    <nav v-if="all" aria-label="全程路线图例" class="flex shrink-0 items-center gap-2 overflow-x-auto pb-1">
+      <button v-for="route in routes" :key="route.d" class="chip text-xs" @click="selectDay(route.d)">
+        <span class="size-2.5 rounded-full" :style="{ backgroundColor: route.color }"></span>
+        Day {{ route.d + 1 }} {{ route.city }}
+      </button>
+      <span class="muted flex shrink-0 items-center gap-1.5 text-xs"><span class="w-5 border-t-2 border-dashed border-slate-500"></span>跨日衔接</span>
+    </nav>
+    <ol v-else-if="chain.length" aria-label="当日路线" class="flex shrink-0 items-center gap-2 overflow-x-auto rounded-lg bg-(--canvas) px-3 py-2 text-xs">
+      <li v-for="(label, i) in chain" :key="i" class="flex shrink-0 items-center whitespace-nowrap">
+        <span v-if="i" class="muted mr-2" aria-hidden="true">→</span>
+        <strong v-if="!i" class="text-emerald-700 dark:text-emerald-300">{{ chain.length === 1 ? '起终点：' : '起点：' }}</strong>
+        <strong v-else-if="i === chain.length - 1" class="text-indigo-700 dark:text-indigo-300">终点：</strong>
+        {{ label }}
+      </li>
+    </ol>
     <div class="relative min-h-[380px] flex-1 overflow-hidden rounded-xl bg-(--canvas)">
       <div ref="canvas" class="h-full w-full" style="width: 100%; height: 100%" aria-label="高德地图" />
-      <div v-if="!key || failed || !points.length" class="absolute inset-0 overflow-auto bg-(--canvas) p-4">
+      <div v-if="!key || failed || !pointCount" class="absolute inset-0 overflow-auto bg-(--canvas) p-4">
         <div class="mb-4 flex flex-wrap items-center gap-2">
           <MapPin class="accent" :size="20" />
           <strong>{{ !key ? '尚未配置高德地图 JS Key' : failed ? '地图加载失败，请检查密钥和网络' : '暂无可用坐标' }}</strong>

@@ -184,10 +184,27 @@ apiClient.interceptors.response.use(
     return response
   },
   (error) => {
-    console.error('响应错误:', error.response?.status, error.message)
+    if (error.config?.url !== '/api/poi/photo') console.error('响应错误:', error.response?.status, error.message)
     return Promise.reject(error)
   }
 )
+
+const attractionPhotos = new Map<string, Promise<string>>()
+
+export function fetchAttractionPhoto(name: string, city?: string): Promise<string> {
+  const key = name.trim()
+  if (!key) return Promise.resolve('')
+  const cached = attractionPhotos.get(key)
+  if (cached) return cached
+  const request = apiClient.get('/api/poi/photo', { params: { name: key, city }, timeout: 12000 })
+    .then(({ data }) => {
+      const url = data?.data?.photo_url
+      return typeof url === 'string' && /^https?:\/\//i.test(url) ? url : ''
+    })
+    .catch(() => '')
+  attractionPhotos.set(key, request)
+  return request
+}
 
 export async function getBackendRuntimeSettings(baseURL?: string): Promise<BackendRuntimeSettings> {
   try {

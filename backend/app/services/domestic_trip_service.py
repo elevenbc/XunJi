@@ -9,7 +9,7 @@ from typing import Optional
 import httpx
 
 from ..config import get_settings
-from ..models.schemas import Attraction, Budget, DayPlan, OpeningHoursInfo, SourceReference, TripPlan, TripWarning
+from ..models.schemas import Attraction, Budget, DayPlan, Location, OpeningHoursInfo, SourceReference, TripPlan, TripWarning
 from .geo import haversine_meters, is_domestic
 from .opening_hours import opening_warning, opening_windows
 
@@ -99,6 +99,21 @@ class DomesticMapClient:
             self.poi_cache[cache_key] = match_poi(attraction, result.get("pois") or [], city)
         return self.poi_cache[cache_key]
 
+    async def lookup_hotel(self, name: str, city: str) -> Optional[Location]:
+        result = await self._get("v5/place/text", {
+            "keywords": name, "region": city, "city_limit": "true", "page_size": 3,
+        })
+        for poi in result.get("pois") or []:
+            if not isinstance(poi, dict):
+                continue
+            try:
+                lon, lat = map(float, _text(poi.get("location")).split(","))
+            except ValueError:
+                continue
+            if is_domestic(lon, lat):
+                return Location(longitude=lon, latitude=lat)
+        return None
+
     async def travel(self, origin: str, destination: str, city: str, transportation: str) -> Optional[int]:
         if re.search(r"混合|mixed|骑行|bicycl", transportation, re.I):
             return None
@@ -133,6 +148,21 @@ def _clock(minutes: int) -> str:
     return f"{'次日 ' if days == 1 else f'+{days}天 ' if days else ''}{minute // 60:02d}:{minute % 60:02d}"
 
 
+async def _fill_hotel_location(day: DayPlan, city: str, maps: DomesticMapClient) -> None:
+    hotel = day.hotel
+    if not hotel or not hotel.name.strip():
+        return
+    if hotel.location and is_domestic(hotel.location.longitude, hotel.location.latitude):
+        return
+    try:
+        location = await maps.lookup_hotel(hotel.name.strip(), city)
+    except Exception:
+        # 酒店坐标仅用于展示，查询失败不影响时间检查。
+        return
+    if location is not None:
+        hotel.location = location
+
+
 async def check_day(day: DayPlan, city: str, maps: DomesticMapClient) -> DayPlan:
     """只更新查询信息、估算时间和提示，不改变景点顺序或内容。"""
     checked = day.model_copy(deep=True)
@@ -140,7 +170,10 @@ async def check_day(day: DayPlan, city: str, maps: DomesticMapClient) -> DayPlan
     checked.schedule_checked_at = china_now()
     checked.schedule_stale = False
     visit_date = date.fromisoformat(checked.date)
-    pois = await asyncio.gather(*(maps.lookup(a, city) for a in checked.attractions))
+    pois, _ = await asyncio.gather(
+        asyncio.gather(*(maps.lookup(a, city) for a in checked.attractions)),
+        _fill_hotel_location(checked, city, maps),
+    )
     routes = await asyncio.gather(*(
         maps.travel(pois[i - 1]["location"], pois[i]["location"], city, checked.transportation)
         if pois[i - 1] and pois[i] else asyncio.sleep(0, result=None)

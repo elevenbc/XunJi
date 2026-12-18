@@ -14,7 +14,7 @@ from fastapi import FastAPI
 
 from app.models.schemas import Attraction, Budget, DayPlan, TripPlan, TripPlanResponse
 from app.services.day_replanner import merge_replanned_day
-from app.services.domestic_trip_service import check_day, match_poi, recalculate_budget
+from app.services.domestic_trip_service import DomesticMapClient, check_day, match_poi, recalculate_budget
 from app.services.opening_hours import opening_warning, opening_windows
 from app.services.task_manager import TripTaskManager
 from app.storage.trip_repository import TripRepository
@@ -93,6 +93,44 @@ class FakeMaps:
 
 
 class FeasibilityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_check_fills_only_missing_hotel_coordinates_on_copy(self):
+        original = day(hotel={"name": "旅行酒店"})
+        async with DomesticMapClient(api_key="") as maps:
+            with patch.object(maps, "lookup", return_value=None), patch.object(maps, "_get", return_value={
+                "pois": [{"location": []}, {"location": "0,0"}, {"location": "116.41,39.91"}]
+            }) as get:
+                checked = await check_day(original, "北京", maps)
+                self.assertIsNone(original.hotel.location)
+                self.assertEqual(checked.hotel.location.model_dump(), {"longitude": 116.41, "latitude": 39.91})
+                await check_day(checked, "北京", maps)
+                get.assert_awaited_once_with("v5/place/text", {
+                    "keywords": "旅行酒店", "region": "北京", "city_limit": "true", "page_size": 3,
+                })
+
+    async def test_hotel_lookup_failure_preserves_location_and_schedule(self):
+        async with DomesticMapClient(api_key="") as maps:
+            with patch.object(maps, "lookup", return_value=None), patch.object(maps, "_get", side_effect=TimeoutError) as get:
+                for location in (None, {"longitude": 0, "latitude": 0}):
+                    original = day(hotel={"name": "旅行酒店", "location": location})
+                    checked = await check_day(original, "北京", maps)
+                    self.assertEqual(checked.hotel, original.hotel)
+                    self.assertEqual(checked.attractions[0].estimated_arrival, original.start_time)
+                self.assertEqual(get.await_count, 2)
+
+    async def test_photo_is_optional_without_cookie_or_on_search_failure(self):
+        from app.api.routes import poi
+        app = FastAPI()
+        app.include_router(poi.router, prefix="/api")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            with patch("app.config.get_settings") as settings, \
+                    patch("app.services.xhs_service.get_photo_from_xhs", side_effect=RuntimeError) as search:
+                for cookie in ("", "expired"):
+                    settings.return_value.xhs_cookie = cookie
+                    response = await client.get("/api/poi/photo", params={"name": "故宫", "city": "北京"})
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.json(), {"success": True, "data": {"name": "故宫", "photo_url": ""}})
+                search.assert_awaited_once()
+
     async def test_check_only_adds_advice_preserves_order_and_content(self):
         original = day(attractions=[attraction(locked=True), attraction("景山公园")])
         result = await check_day(original, "北京", FakeMaps())

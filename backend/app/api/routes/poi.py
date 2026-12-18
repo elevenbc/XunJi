@@ -102,31 +102,15 @@ async def get_attraction_photo(name: str, city: Optional[str] = None):
     Returns:
         图片URL
     """
+    photo_url = ""
     try:
+        from ...config import get_settings
         from ...services.xhs_service import get_photo_from_xhs
-        
-        # 为了避免同名的流行歌曲（如许嵩的《断桥残雪》）、小说或人名干扰
-        # 强制带上前缀“景点”，能够绝对限定搜索范围在旅游打卡贴内
-        query_kw = f"{name} 风景"
-        photo_url = await get_photo_from_xhs(query_kw)
 
-        if not photo_url:
-            # 兜底：交由前端展示默认占位图
-            logger.warning("未找到 {} 的小红书景点图片", name)
-            photo_url = ""
-            
-        return {
-            "success": True,
-            "message": "获取图片成功",
-            "data": {
-                "name": name,
-                "photo_url": photo_url
-            }
-        }
+        if get_settings().xhs_cookie.strip():
+            keyword = f"{city or ''} {name} 风景".strip()
+            photo_url = await get_photo_from_xhs(keyword) or ""
+    except Exception as exc:
+        logger.debug("景点图片不可用: {}", type(exc).__name__)
 
-    except Exception as e:
-        logger.error("获取景点图片失败: {}", e)
-        raise HTTPException(
-            status_code=500,
-            detail=f"获取景点图片失败: {str(e)}"
-        )
+    return {"success": True, "data": {"name": name, "photo_url": photo_url}}
