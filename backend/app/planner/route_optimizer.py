@@ -9,8 +9,9 @@ from ..services.geo import haversine_meters, is_domestic
 
 
 def _valid_slots(day: DayPlan) -> list[int]:
+    flagged = {w.attraction_index for w in day.warnings if w.code == "location_outlier"}
     return [i for i, a in enumerate(day.attractions)
-            if is_domestic(a.location.longitude, a.location.latitude)]
+            if i not in flagged and is_domestic(a.location.longitude, a.location.latitude)]
 
 
 def _point(a: Attraction) -> tuple[float, float]:

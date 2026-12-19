@@ -109,7 +109,8 @@ export interface DayPlan {
   description: string
   transportation: string
   accommodation: string
-  hotel?: Hotel
+  hotel?: Hotel | null
+  accommodation_cost?: number
   attractions: Attraction[]
   meals: Meal[]
   start_time?: string

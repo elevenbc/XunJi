@@ -199,7 +199,8 @@ def extract_knowledge_from_notes(city: str, notes: list[dict], *, llm=None, geoc
 
     def locate(poi):
         try:
-            location = lookup(poi["name"], city)
+            name, zone = poi["name"], poi.get("zone")
+            location = lookup(f"{zone} {name}" if zone and zone not in name else name, city)
             if location:
                 lon, lat = float(location["longitude"]), float(location["latitude"])
                 if is_domestic(lon, lat):

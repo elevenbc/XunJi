@@ -3,8 +3,12 @@
 import asyncio
 import logging
 import math
+import os
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
+from weakref import WeakValueDictionary
 
 import httpx
 from loguru import logger
@@ -78,23 +82,64 @@ def parse_place_pois(data: dict) -> list[POIInfo]:
 
 
 class AmapService:
-    def __init__(self, api_key: str | None = None):
+    # Async callers queue on their own loop. The short timestamp check also
+    # covers synchronous geocoders running asyncio.run in worker threads.
+    _gates = WeakValueDictionary()
+    _guard = threading.Lock()
+    _last_start: dict[str, float] = {}
+
+    def __init__(self, api_key: str | None = None, *, min_interval: float | None = None):
         self.api_key = (get_settings().vite_amap_web_key if api_key is None else api_key).strip()
+        if min_interval is None:
+            placeholder = self.api_key.lower().startswith(("test", "fake", "dummy", "mock", "secret-"))
+            default = 0 if placeholder else .34
+            try:
+                min_interval = float(os.getenv("AMAP_MIN_INTERVAL_SEC", default))
+            except ValueError:
+                min_interval = default
+        self.min_interval = max(0., min_interval) if math.isfinite(min_interval) else .34
+
+    async def _throttle(self):
+        if not self.min_interval:
+            return
+        with self._guard:
+            gate = self._gates.setdefault((asyncio.get_running_loop(), self.api_key), asyncio.Lock())
+        async with gate:
+            while True:
+                with self._guard:
+                    now = time.monotonic()
+                    wait = self._last_start.get(self.api_key, -math.inf) + self.min_interval - now
+                    if wait <= 0:
+                        self._last_start[self.api_key] = now
+                        return
+                await asyncio.sleep(wait)
 
     async def _get(self, path: str, **params) -> dict:
         if not self.api_key:
             return {}
+        async with httpx.AsyncClient(timeout=10, trust_env=False, verify=_TLS) as client:
+            return await self.request(client, path, params)
+
+    async def request(self, client: httpx.AsyncClient, path: str, params: dict) -> dict:
+        if not self.api_key:
+            return {}
         try:
-            async with httpx.AsyncClient(timeout=10, trust_env=False, verify=_TLS) as client:
+            for delay in (0, .45, .9):
+                if delay:
+                    await asyncio.sleep(delay)
+                await self._throttle()
                 response = await client.get(
                     f"https://restapi.amap.com/{path}", params={**params, "key": self.api_key}
                 )
                 response.raise_for_status()
                 data = response.json()
-            if isinstance(data, dict) and str(data.get("status")) == "1":
-                return data
-            code = data.get("infocode") if isinstance(data, dict) else ""
-            logger.warning("AMap returned an error for {} infocode={}", path, code if str(code).isdigit() else "")
+                code = str(data.get("infocode")) if isinstance(data, dict) else ""
+                if code == "10021":
+                    continue
+                if isinstance(data, dict) and str(data.get("status")) == "1":
+                    return data
+                break
+            logger.warning("AMap returned an error for {} infocode={}", path, code if code.isdigit() else "")
         except (httpx.HTTPError, ValueError, OSError) as exc:
             logger.warning("AMap request failed endpoint={} error={}", path, type(exc).__name__)
         return {}

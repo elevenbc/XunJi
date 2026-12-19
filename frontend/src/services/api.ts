@@ -8,6 +8,7 @@ import type {
   KnowledgeCityDetail,
   KnowledgeCitySummary,
   KnowledgeFilters,
+  POIInfo,
   PlanRevisionSummary,
   RuntimeSettings,
   TripChatRequest,
@@ -195,6 +196,13 @@ apiClient.interceptors.response.use(
 )
 
 const attractionPhotos = new Map<string, Promise<string>>()
+
+export async function searchPois(keywords: string, city = '', citylimit = false, limit = 8): Promise<POIInfo[]> {
+  const { data } = await apiClient.get<{ data: POIInfo[] }>('/api/poi/search', {
+    params: { keywords, city, citylimit, limit }, timeout: 30000,
+  })
+  return data.data ?? []
+}
 
 export function fetchAttractionPhoto(name: string, city?: string): Promise<string> {
   const key = name.trim()

@@ -5,7 +5,7 @@ import math
 
 def is_domestic(longitude: float | None, latitude: float | None) -> bool:
     return (isinstance(longitude, (float, int)) and isinstance(latitude, (float, int))
-            and 73 <= longitude <= 136 and 18 <= latitude <= 54)
+            and 72 <= longitude <= 136 and 3 <= latitude <= 54)
 
 
 def haversine_meters(a: tuple[float, float], b: tuple[float, float]) -> float:

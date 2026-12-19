@@ -34,6 +34,7 @@ from .intent import PlanningBrief, parse_planning_intent
 from .prompts import (draft_messages, build_planner_user_prompt,
                       format_hotel_context, format_weather_context)
 from .response_parser import parse_json_object, repair_json_with_llm
+from .geo_verify import verify_and_relocate_plan_locations
 from .route_optimizer import optimize_plan_routes
 from .skeleton import build_route_skeleton
 
@@ -467,6 +468,8 @@ class DomesticTripPlanner:
                 plan = await self._repair_plan(plan, request, brief, route, registry, metrics, deadline)
 
         plan.collection_notices.extend(items.notice for items in evidence.values() if items.notice)
+        with metrics.stage("geo_verify"):
+            await verify_and_relocate_plan_locations(plan, self.amap_service)
         with metrics.stage("route_optimize"):
             plan, stats = optimize_plan_routes(plan)
             metrics.route_distance_before_km = stats["before_km"]

@@ -57,10 +57,14 @@ export function stopPosition(location?: Location): Position | null {
     ? [x, y] : null
 }
 
-function hotelAnchor(hotel?: Hotel) {
+export function domesticPosition(x: number, y: number) {
+  return Number.isFinite(x) && Number.isFinite(y) && x >= 72 && x <= 136 && y >= 3 && y <= 54
+}
+
+function hotelAnchor(hotel?: Hotel | null) {
   const position = stopPosition(hotel?.location)
   // Keep hotel bounds in sync with backend/app/services/geo.py.
-  if (!hotel || !position || position[0] < 73 || position[0] > 136 || position[1] < 18 || position[1] > 54) return null
+  if (!hotel || !position || !domesticPosition(...position)) return null
   return { kind: 'hotel' as const, label: hotel.name, address: hotel.address, position }
 }
 
@@ -84,7 +88,7 @@ export function resolveDayEndpoints(plan: TripPlan, dayIndex: number) {
   const origin = previous && (sameCity || loop || day.is_transfer_day || day.day_type === 'transfer')
     ? hotelAnchor(previous.hotel) : null
   return {
-    startHotel: previous?.overnight_zone && day.start_anchor === previous.overnight_zone ? origin : null,
+    startHotel: !day.start_anchor || day.start_anchor === previous?.overnight_zone ? origin : null,
     endHotel: day.overnight_zone && (!day.end_anchor || day.end_anchor === day.overnight_zone) ? current : null,
     startAnchor: namedAnchor(day.start_anchor || previous?.overnight_zone || (!origin && day.zone) || null,
       origin ?? (day.attractions.length ? current ?? stopAnchor(day.attractions[0]) : null)),

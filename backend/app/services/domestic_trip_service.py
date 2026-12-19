@@ -8,9 +8,10 @@ from typing import Optional
 
 import httpx
 
-from ..config import get_settings
 from ..models.schemas import Attraction, Budget, DayPlan, Location, OpeningHoursInfo, SourceReference, TripPlan, TripWarning
 from ..planner.candidates import is_attraction_poi, normalize_poi_name
+from ..planner.geo_verify import plan_mode, verify_day_locations
+from .amap_service import AmapService
 from .geo import haversine_meters, is_domestic
 from .opening_hours import opening_warning, opening_windows
 
@@ -68,7 +69,8 @@ def match_poi(attraction: Attraction, pois: list[dict], city: str = "", *,
 
 class DomesticMapClient:
     def __init__(self, api_key: Optional[str] = None):
-        self.api_key = get_settings().vite_amap_web_key if api_key is None else api_key
+        self.amap = AmapService(api_key)
+        self.route_mode = None
         self.client = httpx.AsyncClient(timeout=6, trust_env=False)
         self.limit = asyncio.Semaphore(5)
         self.poi_cache: dict[tuple, Optional[dict]] = {}
@@ -81,29 +83,19 @@ class DomesticMapClient:
         await self.client.aclose()
 
     async def _get(self, path: str, params: dict) -> dict:
-        if not self.api_key:
-            return {}
-        try:
-            async with self.limit:
-                response = await self.client.get(
-                    f"https://restapi.amap.com/{path}", params={**params, "key": self.api_key}
-                )
-                response.raise_for_status()
-                data = response.json()
-                return data if isinstance(data, dict) and data.get("status") == "1" else {}
-        except (httpx.HTTPError, ValueError):
-            # 不向日志输出包含 Key 的 URL；查询失败只产生待核实提示。
-            return {}
+        async with self.limit:
+            return await self.amap.request(self.client, path, params)
 
     async def lookup(self, attraction: Attraction, city: str) -> Optional[dict]:
-        cache_key = (city, attraction.name_zh or attraction.name, attraction.location.longitude, attraction.location.latitude)
+        cache_key = (city, attraction.name_zh or attraction.name, attraction.poi_id,
+                     attraction.location.longitude, attraction.location.latitude)
         if cache_key not in self.poi_cache:
             params = {"keywords": attraction.name_zh or attraction.name, "show_fields": "business", "page_size": 5}
             result = await self._get("v5/place/text", {**params, "region": city, "city_limit": "true"})
             match = match_poi(attraction, result.get("pois") or [], city)
             if not match:
                 result = await self._get("v5/place/text", {**params, "city_limit": "false"})
-                match = match_poi(attraction, result.get("pois") or [], allow_distant_exact=True)
+                match = match_poi(attraction, result.get("pois") or [], allow_distant_exact=not attraction.poi_id)
             self.poi_cache[cache_key] = match
         return self.poi_cache[cache_key]
 
@@ -172,19 +164,26 @@ async def _fill_hotel_location(day: DayPlan, city: str, maps: DomesticMapClient)
 
 
 async def check_day(day: DayPlan, city: str, maps: DomesticMapClient) -> DayPlan:
-    """只更新查询信息、估算时间和提示，不改变景点顺序或内容。"""
+    """先纠偏，再查询营业时间与路程，保留原景点顺序。"""
     checked = day.model_copy(deep=True)
-    checked.warnings = []
+    checked.warnings = [w for w in checked.warnings if w.code == "location_outlier"]
+    await verify_day_locations(checked, getattr(maps, "amap", maps),
+                               route_mode=getattr(maps, "route_mode", None), fallback_city=city)
+    flagged = {w.attraction_index for w in checked.warnings}
     checked.schedule_checked_at = china_now()
     checked.schedule_stale = False
     visit_date = date.fromisoformat(checked.date)
     pois, _ = await asyncio.gather(
-        asyncio.gather(*(maps.lookup(a, city) for a in checked.attractions), return_exceptions=True),
+        asyncio.gather(*(maps.lookup(a, city) if i not in flagged else asyncio.sleep(0, result=None)
+                         for i, a in enumerate(checked.attractions)), return_exceptions=True),
         _fill_hotel_location(checked, city, maps),
     )
     if not checked.attractions:
         return checked
-    pois = [poi if isinstance(poi, dict) else None for poi in pois]
+    # A national fallback may return a unique namesake far away. Never attach
+    # its ID, hours or travel legs to a different position on the draft map.
+    pois = [match_poi(stop, [poi]) if isinstance(poi, dict) else None
+            for stop, poi in zip(checked.attractions, pois)]
     routes = await asyncio.gather(*(
         maps.travel(pois[i - 1]["location"], pois[i]["location"], city, checked.transportation)
         if pois[i - 1] and pois[i] else asyncio.sleep(0, result=None)
@@ -249,6 +248,7 @@ async def check_day(day: DayPlan, city: str, maps: DomesticMapClient) -> DayPlan
 async def check_plan(plan: TripPlan, day_index: Optional[int] = None) -> TripPlan:
     result = plan.model_copy(deep=True)
     async with DomesticMapClient() as maps:
+        maps.route_mode = plan_mode(plan)
         indices = [day_index] if day_index is not None else list(range(len(result.days)))
         # 小批量处理，避免长行程一次发出大量请求。
         for offset in range(0, len(indices), 3):
@@ -262,7 +262,7 @@ async def check_plan(plan: TripPlan, day_index: Optional[int] = None) -> TripPla
 def recalculate_budget(plan: TripPlan) -> None:
     budget = plan.budget.model_copy() if plan.budget else Budget()
     budget.total_attractions = round(sum(a.ticket_price for d in plan.days for a in d.attractions), 2)
-    budget.total_hotels = round(sum(d.hotel.estimated_cost for d in plan.days if d.hotel), 2)
+    budget.total_hotels = round(sum(d.hotel.estimated_cost if d.hotel else d.accommodation_cost for d in plan.days), 2)
     budget.total_meals = round(sum(m.estimated_cost for d in plan.days for m in d.meals), 2)
     budget.total = round(budget.total_attractions + budget.total_hotels + budget.total_meals
         + budget.total_transportation + budget.total_inter_city_transport, 2)

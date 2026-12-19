@@ -13,6 +13,7 @@ from loguru import logger
 from ...agents.trip_planner_agent import get_trip_planner_agent
 from ...models.schemas import TripDayRequest, TripPlan, TripPlanResponse, TripRequest, TripSaveRequest
 from ...planner.route_optimizer import optimize_plan_routes
+from ...planner.geo_verify import plan_mode
 from ...services.domestic_trip_service import DomesticMapClient, check_day, check_plan, recalculate_budget
 from ...services.knowledge_graph_service import build_knowledge_graph
 from ...services.task_manager import TripTaskManager
@@ -194,7 +195,7 @@ def _plan_response(plan: TripPlan, plan_id: str, revision: int, language: str = 
         revision=revision, graph_data=build_knowledge_graph(plan, language=language))
 
 
-@router.post("/plans/{plan_id}/check-day", response_model=TripPlanResponse, summary="检查国内单日行程（仅提示）")
+@router.post("/plans/{plan_id}/check-day", response_model=TripPlanResponse, summary="检查单日行程并纠正疑似错位的景点")
 async def check_trip_day(plan_id: str, request: TripDayRequest):
     task, saved = _saved_plan(plan_id, request.expected_revision)
     _validate_draft(request.plan, saved.data)
@@ -228,6 +229,7 @@ async def save_trip_plan(plan_id: str, request: TripSaveRequest):
     plan = request.plan.model_copy(deep=True)
     # 只查询内容有变化的日期；不信任客户端的“已检查”标志。
     async with DomesticMapClient() as maps:
+        maps.route_mode = plan_mode(plan)
         for index, (day, previous) in enumerate(zip(plan.days, saved.data.days)):
             if day.model_dump() != previous.model_dump():
                 plan.days[index] = await check_day(day, day.city or plan.city, maps)

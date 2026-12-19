@@ -50,8 +50,8 @@ const chain = computed(() => {
   const route = routes.value[0]
   if (!route || all.value) return []
   const labels = route.stops.map(s => s.stop.name)
-  const start = route.startAnchor?.kind === 'label' ? route.startAnchor.label : route.start?.label
-  const end = route.endAnchor?.kind === 'label' ? route.endAnchor.label : route.end?.label
+  const start = route.start?.label ?? (route.startAnchor?.kind === 'label' ? route.startAnchor.label : '')
+  const end = route.end?.label ?? (route.endAnchor?.kind === 'label' ? route.endAnchor.label : '')
   if (start && start !== labels[0]) labels.unshift(start)
   if (end && end !== labels[labels.length - 1]) labels.push(end)
   return labels
@@ -176,7 +176,8 @@ function draw() {
   let previous: Position | undefined
   for (const { start, end, path, fullPath, color, shared } of routes.value) {
     if (all.value && fullPath.length) {
-      if (previous) line([previous, fullPath[0]], '#64748b', 'transfer')
+      if (previous && (previous[0] !== fullPath[0][0] || previous[1] !== fullPath[0][1]))
+        line([previous, fullPath[0]], '#64748b', 'transfer')
       line(fullPath, color)
       previous = fullPath[fullPath.length - 1]
     } else if (path.length) {

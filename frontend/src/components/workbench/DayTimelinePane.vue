@@ -4,10 +4,11 @@ import { ArrowDown, BedDouble, CalendarDays, CloudSun, ListChecks, Sparkles, Tra
 import { useTripStore } from '@/stores/trip'
 import { errorMessage } from '@/services/errors'
 import { allowsEmptyDay, cityKey, extractFocusTerms, matchesFocusTerms, mealNames, resolveDayEndpoints, sourceLink } from '@/utils/tripDetails'
-import type { Attraction } from '@/types'
+import type { Attraction, Meal } from '@/types'
 import AttractionCard from './AttractionCard.vue'
+import PoiEditModal from './PoiEditModal.vue'
 import SourceList from './SourceList.vue'
-import { editDay } from './dayEdits'
+import { editDay, type DayEdit } from './dayEdits'
 
 const props = defineProps<{ visible: boolean }>()
 defineEmits<{ 'open-settings': [] }>()
@@ -28,7 +29,7 @@ const focusCount = computed(() => trip.draftPlan?.days.reduce(
 const day = computed(() => trip.currentDay)
 const index = computed(() => trip.selectedDayIndex)
 const endpoints = computed(() => trip.draftPlan && resolveDayEndpoints(trip.draftPlan, index.value))
-const start = computed(() => endpoints.value?.startAnchor)
+const start = computed(() => endpoints.value?.startHotel || endpoints.value?.startAnchor)
 const stay = computed(() => day.value?.hotel?.name || day.value?.accommodation)
 const daySources = computed(() => {
   const sources = day.value
@@ -61,6 +62,36 @@ const message = ref('')
 const checking = ref(false)
 const allLocked = computed(() => day.value?.attractions.every(a => a.locked))
 const canCheck = computed(() => !trip.busy && !!trip.planId)
+const modal = ref<{ mode: 'add-stop' | 'edit-stop' | 'edit-hotel'; index?: number }>()
+const mealForm = ref<{ index?: number; meal: Meal }>()
+
+function confirm(edit: DayEdit) {
+  editDay(trip, edit)
+  modal.value = undefined
+}
+
+function openMeal(i?: number) {
+  mealForm.value = { index: i, meal: i == null ? { type: 'lunch', name: '', estimated_cost: 0 }
+    : { estimated_cost: 0, ...day.value!.meals[i] } }
+}
+
+function submitMeal() {
+  if (!mealForm.value) return
+  const { index: i, meal } = mealForm.value
+  if (!meal.name.trim()) return
+  const old = i == null ? null : day.value?.meals[i]
+  if (old && (old.name !== meal.name || old.address !== meal.address)) {
+    delete meal.location
+    delete meal.poi_id
+    meal.sources = []
+  }
+  editDay(trip, i == null ? { type: 'add-meal', meal } : { type: 'update-meal', index: i, meal })
+}
+
+watch(day, () => {
+  modal.value = undefined
+  mealForm.value = undefined
+})
 
 function setStart(event: Event) {
   const input = event.target as HTMLInputElement
@@ -149,6 +180,8 @@ async function run(replan: boolean) {
             <input type="time" class="field w-auto px-2" :disabled="trip.busy" :value="day.start_time || '09:00'"
               @change="setStart" />
           </label>
+          <button class="primary text-[13px]" :disabled="trip.busy || day.attractions.length >= 20"
+            @click="modal = { mode: 'add-stop' }">+ 添加景点</button>
           <button class="secondary text-[13px]" :disabled="!canCheck" @click="run(false)">
             <ListChecks :size="16" />{{ checking ? '检查中…' : '检查当天安排' }}
           </button>
@@ -196,7 +229,12 @@ async function run(replan: boolean) {
           </div>
           <AttractionCard :stop="stop" :city="day.city || trip.draftPlan?.city" :index="i" :day-index="index" :count="day.attractions.length" :allow-empty="allowsEmptyDay(day)" :busy="trip.busy"
             :active="trip.selectedAttractionKey === index + ':' + i" :warnings="day.warnings" :is-focus="isFocus(stop)"
-            @select="trip.selectAttraction(index, i)" @edit="editDay(trip, $event)" />
+            @select="trip.selectAttraction(index, i)" @edit="editDay(trip, $event)"
+            @edit-stop="modal = { mode: 'edit-stop', index: i }" />
+        </li>
+        <li class="mt-3">
+          <button class="secondary accent w-full border-dashed" :disabled="trip.busy || day.attractions.length >= 20"
+            @click="modal = { mode: 'add-stop' }">{{ day.attractions.length >= 20 ? '当天已达 20 站' : '+ 添加景点' }}</button>
         </li>
         <li aria-label="当日终点">
           <div class="muted ml-8 flex items-center gap-2 border-l border-dashed border-indigo-400 py-3 pl-4 text-xs">
@@ -206,7 +244,7 @@ async function run(replan: boolean) {
             <span class="grid size-8 shrink-0 place-items-center rounded-full bg-[#4f46e5] font-bold text-white">终</span>
             <div>
               <strong class="mr-2 text-indigo-700 dark:text-indigo-300">{{ stay && !day.end_anchor ? '返程入住' : '当日结束点' }}</strong>
-              {{ day.end_anchor || day.overnight_zone || stay || endpoints?.endAnchor?.label }}
+              {{ endpoints?.endHotel?.label || day.end_anchor || stay || day.overnight_zone || endpoints?.endAnchor?.label }}
               <p v-if="!day.end_anchor && day.hotel?.address" class="muted mt-1 text-xs">{{ day.hotel.address }}</p>
             </div>
           </div>
@@ -214,18 +252,47 @@ async function run(replan: boolean) {
       </ol>
       <div class="mt-4 grid gap-3 sm:grid-cols-2">
         <article class="panel space-y-2 p-4 sm:p-4">
-          <h3 class="heading text-base"><BedDouble />当日住宿</h3>
-          <p>{{ day.hotel?.name || day.overnight_zone || day.accommodation || (day.day_type === 'departure' ? '返程日无需住宿' : '待安排') }}</p>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="heading text-base"><BedDouble />当日住宿</h3>
+            <button class="chip accent" :disabled="trip.busy" @click="modal = { mode: 'edit-hotel' }">更换住宿</button>
+          </div>
+          <p>{{ stay || day.overnight_zone || (day.day_type === 'departure' ? '返程日无需住宿' : '待安排') }}</p>
+          <p v-if="day.hotel && day.accommodation && day.accommodation !== stay" class="muted text-xs">{{ day.accommodation }}</p>
           <p class="muted text-xs">{{ day.hotel?.address }} {{ day.hotel?.price_range }}</p>
+          <p v-if="day.hotel?.estimated_cost || day.accommodation_cost" class="accent text-sm">¥{{ day.hotel?.estimated_cost ?? day.accommodation_cost }} / 晚</p>
         </article>
         <article class="panel space-y-2 p-4 sm:p-4">
-          <h3 class="heading text-base"><Utensils />餐饮</h3>
-          <p v-for="(meal, n) in day.meals" :key="n" class="text-[13px]">
-            <span class="mr-2 muted">{{ mealNames[meal.type] }}</span>{{ meal.name }}
-          </p>
-          <p v-if="!day.meals.length" class="muted">待安排</p>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="heading text-base"><Utensils />餐饮</h3>
+            <button class="chip accent" :disabled="trip.busy" @click="openMeal()">+ 添加餐饮</button>
+          </div>
+          <div v-for="(meal, n) in day.meals" :key="n" class="flex flex-wrap items-center gap-2 text-[13px]">
+            <div class="min-w-0 flex-1 wrap-anywhere">
+              <span class="mr-2 muted">{{ mealNames[meal.type] }}</span>{{ meal.name }}
+              <span v-if="meal.estimated_cost" class="accent"> ¥{{ meal.estimated_cost }}</span>
+              <p class="muted text-xs">{{ meal.address }} {{ meal.description }}</p>
+            </div>
+            <button class="accent py-2" :disabled="trip.busy" @click="openMeal(n)">编辑</button>
+            <button class="danger py-2" :disabled="trip.busy" @click="editDay(trip, { type: 'delete-meal', index: n })">删除餐饮</button>
+          </div>
+          <p v-if="!day.meals.length && !mealForm" class="muted">待安排</p>
+          <form v-if="mealForm" class="space-y-2 rounded-xl bg-(--canvas) p-3 text-xs" @submit.prevent="submitMeal">
+            <select v-model="mealForm.meal.type" aria-label="餐次" class="field">
+              <option v-for="(label, key) in mealNames" :key="key" :value="key">{{ label }}</option>
+            </select>
+            <input v-model.trim="mealForm.meal.name" required class="field" aria-label="餐饮名称" placeholder="餐厅或菜品名称" />
+            <input v-model.trim="mealForm.meal.address" class="field" aria-label="餐饮地址" placeholder="地址（可选）" />
+            <input v-model.trim="mealForm.meal.description" class="field" aria-label="用餐说明" placeholder="用餐说明（可选）" />
+            <label>预估费用（¥）<input v-model.number="mealForm.meal.estimated_cost" type="number" class="field" min="0" step="0.01" required /></label>
+            <div class="flex flex-wrap gap-2">
+              <button class="primary" :disabled="trip.busy || !mealForm.meal.name">确认餐饮</button>
+              <button type="button" class="secondary" @click="mealForm = undefined">取消</button>
+            </div>
+          </form>
         </article>
       </div>
+      <PoiEditModal v-if="modal" v-bind="modal" :day="day" :city="day.city || trip.draftPlan?.city || ''"
+        @close="modal = undefined" @confirm="confirm" />
     </template>
   </section>
 </template>

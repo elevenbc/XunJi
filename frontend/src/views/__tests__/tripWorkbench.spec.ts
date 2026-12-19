@@ -141,6 +141,141 @@ function mockRoutes() {
 }
 
 describe('trip workbench', () => {
+  it('relocates from the warning dialog, preserves XHS and redraws both route views with undo', async () => {
+    const response = fixture()
+    const day = response.data!.days[0]
+    const post = { kind: 'xhs' as const, title: '冬季喀纳斯', url: 'https://xhslink.com/abc', fetched_at: '' }
+    day.city = '新疆'
+    day.zone = '喀纳斯'
+    Object.assign(day.attractions[0], { name: '神仙湾', location: { longitude: 77.8476, latitude: 35.5676 }, sources: [post] })
+    day.warnings = [{ code: 'location_outlier', message: '偏离片区', severity: 'warning', attraction_index: 0 }]
+    const hit = { id: 'kanas', name: '喀纳斯神仙湾', type: '景区', address: '布尔津县',
+      location: { longitude: 87.12, latitude: 48.69 } }
+    const search = vi.spyOn(api.default, 'get').mockResolvedValue({ data: { data: [hit] } })
+    const { lines, panTo } = mockRoutes()
+    const { root, trip } = await setup(true, 'test-key', response)
+    await vi.dynamicImportSettled()
+    const correct = root.button('一键纠偏定位')
+    ;(correct.props.onClick as (event: Event) => void)(new Event('click'))
+    await nextTick()
+    const dialog = root.find('dialog', el => el.props['aria-label'] === '编辑/纠偏景点')
+    const searchForm = dialog.find('form', el => el.content.includes('搜索'))
+    await (searchForm.props.onSubmit as (event: Event) => Promise<void>)(new Event('submit'))
+    await nextTick()
+    expect(search).toHaveBeenCalledWith('/api/poi/search', expect.objectContaining({
+      params: { keywords: '喀纳斯 神仙湾', city: '新疆', citylimit: false, limit: 8 },
+    }))
+    await dialog.find('button', el => el.content.includes(hit.name)).click()
+    const edit = dialog.find('form', el => el.props.id === 'poi-edit')
+    ;(edit.props.onSubmit as (event: Event) => void)(new Event('submit'))
+    await nextTick()
+    expect(trip.currentDay?.attractions[0]).toMatchObject({ location: hit.location, address: hit.address,
+      name: hit.name, poi_id: hit.id, sources: [post, expect.objectContaining({ kind: 'amap' })] })
+    expect(trip.currentDay?.warnings).toEqual([])
+    expect(trip.currentDay?.schedule_stale).toBe(true)
+    expect(trip.graphData?.nodes[0]).toMatchObject({ name: hit.name, location: hit.location, sources_count: 2 })
+    expect(panTo).toHaveBeenLastCalledWith([87.12, 48.69])
+    expect(lines[0]).toMatchObject({ path: [[87.12, 48.69], [117, 39]] })
+    await root.button('全程路线').click()
+    await root.button('撤销').click()
+    expect(lines[0]).toMatchObject({ path: [[77.8476, 35.5676], [117, 39]] })
+    expect(trip.graphData).toEqual(response.graph_data)
+    await root.button('重做').click()
+    expect(lines[0]).toMatchObject({ path: [[87.12, 48.69], [117, 39]] })
+    expect(trip.isDirty).toBe(true)
+  })
+
+  it('adds a stop, changes the overnight anchor and meals, and restores each draft and graph', async () => {
+    const response = fixture()
+    const [first, second] = response.data!.days
+    first.hotel = { ...hotel('旧酒店', 115), estimated_cost: 300 }
+    first.meals[0].estimated_cost = 100
+    first.overnight_zone = '东城'
+    second.city = first.city
+    const { lines, pins } = mockRoutes()
+    const { root, trip } = await setup(true, 'test-key', response)
+    await vi.dynamicImportSettled()
+    await root.button('全程路线').click()
+    editDay(trip, { type: 'add-stop', stop: { ...first.attractions[0], name: '新景点',
+      location: { longitude: 116.5, latitude: 39 }, ticket_price: 25.55 } })
+    await nextTick()
+    expect(trip.selectedAttractionKey).toBe('0:2')
+    expect(pins.has('D1·3')).toBe(true)
+    const added = trip.graphData!.nodes.find(n => n.name === '新景点')!
+    expect(added.attraction_index).toBe(2)
+    expect(trip.graphData!.edges).toContainEqual(expect.objectContaining({ source: '1', target: added.id, edge_type: 'route' }))
+    expect(trip.draftPlan?.budget).toMatchObject({ total: 685.55, total_attractions: 85.55 })
+    editDay(trip, { type: 'update-hotel', hotel: { ...hotel('新酒店', 114), estimated_cost: 240.25 }, accommodation: '东城' })
+    await nextTick()
+    expect(lines).toMatchObject([{ path: [[114, 39], [116, 39], [117, 39], [116.5, 39], [114, 39]] },
+      { path: [[114, 39], [118, 39]] }])
+    expect(trip.graphData!.nodes.some(n => n.name === '新酒店')).toBe(true)
+    expect(trip.draftPlan?.budget).toMatchObject({ total_hotels: 240.25, total: 625.8 })
+    editDay(trip, { type: 'add-meal', meal: { type: 'snack', name: '酸奶', estimated_cost: 10.1 } })
+    editDay(trip, { type: 'update-meal', index: 1, meal: { type: 'snack', name: '奶茶', estimated_cost: 12.2 } })
+    expect(trip.draftPlan?.budget).toMatchObject({ total_meals: 112.2, total: 638 })
+    expect(trip.graphData!.nodes.some(n => n.name.includes('奶茶'))).toBe(true)
+    editDay(trip, { type: 'delete-meal', index: 1 })
+    expect(trip.currentDay?.meals).toEqual(first.meals)
+    expect(trip.draftPlan?.budget).toMatchObject({ total_meals: 100, total: 625.8 })
+    editDay(trip, { type: 'update-hotel', hotel: null, accommodation: '东城附近', accommodation_cost: 200 })
+    await nextTick()
+    expect(trip.currentDay?.hotel).toBeNull()
+    expect(trip.draftPlan?.budget).toMatchObject({ total_hotels: 200, total: 585.55 })
+    expect(pins.has('D2·起')).toBe(false)
+    const finalGraph = trip.graphData
+    for (let i = 0; i < 6; i++) trip.undo()
+    await nextTick()
+    expect(trip.draftPlan).toEqual(response.data)
+    expect(trip.graphData).toEqual(response.graph_data)
+    expect(pins.has('D1·3')).toBe(false)
+    for (let i = 0; i < 6; i++) trip.redo()
+    await nextTick()
+    expect(trip.graphData).toEqual(finalGraph)
+    expect(trip.draftPlan?.budget?.total).toBe(585.55)
+    expect(pins.has('D1·3')).toBe(true)
+  })
+
+  it('keeps the other outlier attached after reorder and manual coordinate correction', async () => {
+    const response = fixture()
+    const [day] = response.data!.days
+    day.warnings = day.attractions.map((stop, i) => ({
+      code: 'location_outlier', severity: 'warning', attraction_index: i, message: stop.name,
+    }))
+    const { trip } = await setup(true, '', response)
+    editDay(trip, { type: 'move', index: 0, to: 1 })
+    editDay(trip, { type: 'update-stop', index: 1, patch: {
+      location: { longitude: 116.4, latitude: 39.9 }, ticket_price: 19.99, description: '从午门进入',
+    } })
+    expect(trip.currentDay?.warnings).toMatchObject([{ message: '景山', attraction_index: 0 }])
+    expect(trip.draftPlan?.budget).toMatchObject({ total: 659.99, total_attractions: 59.99 })
+    expect(trip.graphData?.nodes.find(n => n.id === '0')?.value).toContain('从午门进入')
+    expect(trip.graphData?.nodes.filter(n => n.node_type === 'risk')).toMatchObject([{ name: '景山', attraction_index: 0 }])
+    trip.undo()
+    expect(trip.currentDay?.warnings).toHaveLength(2)
+    trip.redo()
+    expect(trip.currentDay?.warnings).toHaveLength(1)
+  })
+
+  it('allows the first stop on an empty transfer day and rejects invalid coordinates', async () => {
+    const response = fixture()
+    const day = response.data!.days[0]
+    const stop = day.attractions[0]
+    Object.assign(day, { day_type: 'transfer', attractions: [], warnings: [] })
+    delete response.graph_data
+    const { root, trip } = await setup(true, '', response)
+    await root.button('+ 添加景点').click()
+    await root.button('取消').click()
+    editDay(trip, { type: 'add-stop', stop: { ...stop, location: { longitude: 71, latitude: 39 } } })
+    expect(trip.canUndo).toBe(false)
+    editDay(trip, { type: 'add-stop', stop })
+    await nextTick()
+    expect(trip.currentDay?.attractions).toHaveLength(1)
+    expect(trip.selectedAttractionKey).toBe('0:0')
+    expect(trip.graphData?.nodes.some(n => n.name === stop.name)).toBe(true)
+    expect(root.content).toContain('116.00000, 39.00000')
+  })
+
   it('keeps regional endpoints and saves an empty transfer day', async () => {
     const response = fixture()
     const plan = response.data!

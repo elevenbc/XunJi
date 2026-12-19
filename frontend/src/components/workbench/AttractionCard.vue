@@ -19,7 +19,7 @@ const props = defineProps<{
   busy: boolean
   warnings?: TripWarning[]
 }>()
-const emit = defineEmits<{ select: []; edit: [edit: DayEdit] }>()
+const emit = defineEmits<{ select: []; edit: [edit: DayEdit]; 'edit-stop': [] }>()
 const alerts = computed(() => props.warnings?.filter(w => w.attraction_index === props.index))
 const over = ref(false)
 const card = ref<HTMLElement>()
@@ -117,7 +117,11 @@ function drop(event: DragEvent) {
     </div>
     <p class="muted mt-2 text-xs leading-5">高德 · {{ stop.opening_hours?.weekly_text || '开放时间待核实' }}</p>
     <p v-if="stop.reservation_tips" class="mt-1 text-[13px] accent">预约提示 · {{ stop.reservation_tips }}</p>
-    <p v-for="(w, n) in alerts" :key="n" class="warning mt-2">{{ w.message }}</p>
+    <div v-for="(w, n) in alerts" :key="n" class="warning mt-2 flex flex-wrap items-center justify-between gap-2">
+      <span>{{ w.message }}</span>
+      <button v-if="w.code === 'location_outlier'" class="primary min-h-8 text-xs" :disabled="busy"
+        @click.stop="emit('edit-stop')">一键纠偏定位</button>
+    </div>
     <div v-if="stop.sources?.length" class="mt-3 rounded-xl bg-(--canvas) p-3">
       <h4 class="text-xs font-semibold">推荐依据与出处</h4>
       <SourceList :sources="stop.sources" />
@@ -134,6 +138,7 @@ function drop(event: DragEvent) {
         <input type="number" min="0" step="0.01" required class="field min-h-9 w-20 px-1.5 py-1"
           :value="stop.ticket_price ?? 0" @change="updateNumber('price', $event)" />
       </label>
+      <button class="chip accent min-h-9" @click="emit('edit-stop')">编辑/纠偏</button>
       <div class="ml-auto flex">
         <button class="icon-btn" :class="{ 'accent bg-(--tint)': stop.locked }" :title="stop.locked ? '解锁' : '锁定'"
           :aria-pressed="!!stop.locked" @click="emit('edit', { type: 'lock', index })">

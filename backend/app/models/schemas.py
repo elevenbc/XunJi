@@ -168,6 +168,7 @@ class DayPlan(BaseModel):
     description: str = Field(..., description="当日行程描述")
     transportation: str = Field(..., description="交通方式")
     accommodation: str = Field(..., description="住宿")
+    accommodation_cost: float = Field(default=0, ge=0, description="未选具体酒店时的每晚估价")
     hotel: Optional[Hotel] = Field(default=None, description="推荐酒店")
     attractions: List[Attraction] = Field(default=[], description="景点列表")
     meals: List[Meal] = Field(default=[], description="餐饮列表")

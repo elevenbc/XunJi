@@ -1,9 +1,9 @@
 """POI相关API路由"""
 
 from loguru import logger
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
-from typing import List, Optional
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel
+from typing import Annotated, Optional
 from ...services.amap_service import get_amap_service
 
 router = APIRouter(prefix="/poi", tags=["POI"])
@@ -57,7 +57,8 @@ async def get_poi_detail(poi_id: str):
     summary="搜索POI",
     description="根据关键词搜索POI"
 )
-async def search_poi(keywords: str, city: str = "北京"):
+async def search_poi(keywords: str, city: str = "", citylimit: bool = False,
+                     limit: Annotated[int, Query(ge=1, le=20)] = 8):
     """
     搜索POI
 
@@ -70,7 +71,7 @@ async def search_poi(keywords: str, city: str = "北京"):
     """
     try:
         amap_service = get_amap_service()
-        result = await amap_service.asearch_poi(keywords, city)
+        result = await amap_service.asearch_poi(keywords, city=city, citylimit=citylimit, limit=limit)
 
         return {
             "success": True,
@@ -79,10 +80,10 @@ async def search_poi(keywords: str, city: str = "北京"):
         }
 
     except Exception as e:
-        logger.error("搜索 POI 失败: {}", e)
+        logger.error("搜索 POI 失败: {}", type(e).__name__)
         raise HTTPException(
             status_code=500,
-            detail=f"搜索POI失败: {str(e)}"
+            detail="搜索POI失败"
         )
 
 
