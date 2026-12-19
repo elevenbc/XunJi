@@ -44,6 +44,10 @@ export function sourceLink(url: string, kind: SourceReference['kind'] = 'note') 
 
 export const cityRoute = (plan: TripPlan) => plan.cities?.join(' → ') || plan.city
 
+export function cityKey(name?: string) {
+  return name?.trim().replace(/^中国-/, '').replace(/(?:地区|自治州|市|县|区)$/, '') ?? ''
+}
+
 export type Position = [number, number]
 
 export function stopPosition(location?: Location): Position | null {
@@ -72,16 +76,19 @@ function namedAnchor(label: string | null | undefined, fallback: ReturnType<type
 
 export function resolveDayEndpoints(plan: TripPlan, dayIndex: number) {
   const day = plan.days[dayIndex]
-  if (!day) return { startAnchor: null, endAnchor: null }
+  if (!day) return { startAnchor: null, endAnchor: null, startHotel: null, endHotel: null }
   const previous = plan.days[dayIndex - 1]
-  const sameCity = previous && (previous.city || plan.city) === (day.city || plan.city)
+  const sameCity = previous && cityKey(previous.city || plan.city) === cityKey(day.city || plan.city)
   const loop = plan.route_mode === 'regional_loop' || plan.scope === 'province' || plan.scope === 'region'
   const current = hotelAnchor(day.hotel)
   const origin = previous && (sameCity || loop || day.is_transfer_day || day.day_type === 'transfer')
     ? hotelAnchor(previous.hotel) : null
   return {
-    startAnchor: namedAnchor(day.start_anchor, origin ?? (day.attractions.length ? current ?? stopAnchor(day.attractions[0]) : null)),
-    endAnchor: namedAnchor(day.end_anchor, current ?? stopAnchor(day.attractions[day.attractions.length - 1])),
+    startHotel: previous?.overnight_zone && day.start_anchor === previous.overnight_zone ? origin : null,
+    endHotel: day.overnight_zone && (!day.end_anchor || day.end_anchor === day.overnight_zone) ? current : null,
+    startAnchor: namedAnchor(day.start_anchor || previous?.overnight_zone || (!origin && day.zone) || null,
+      origin ?? (day.attractions.length ? current ?? stopAnchor(day.attractions[0]) : null)),
+    endAnchor: namedAnchor(day.end_anchor || day.overnight_zone, current ?? stopAnchor(day.attractions[day.attractions.length - 1])),
   }
 }
 

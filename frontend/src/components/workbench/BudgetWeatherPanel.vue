@@ -9,7 +9,9 @@ const trip = useTripStore()
 const plan = computed(() => trip.draftPlan)
 const budget = computed(() => plan.value?.budget)
 const items = computed(() => budget.value ? budgetItems(budget.value) : [])
-const suggestions = computed(() => parseTravelSuggestions(plan.value?.overall_suggestions || ''))
+const tradeoffs = computed(() => plan.value?.planning_brief?.tradeoffs ?? [])
+const suggestions = computed(() => parseTravelSuggestions((plan.value?.overall_suggestions || '')
+  .split('\n').filter(line => !tradeoffs.value.includes(line.trim())).join('\n')))
 const tipStyles = {
   booking: { icon: Ticket, color: 'bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300' },
   transport: { icon: TrainFront, color: 'bg-sky-50 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300' },
@@ -64,6 +66,12 @@ watch(items, draw)
         </article>
       </div>
       <p v-if="!plan.weather_info.length" class="muted">暂无预报，临行前请再次确认天气。</p>
+    </div>
+    <div v-if="tradeoffs.length" class="rounded-xl bg-(--tint) p-4">
+      <h2 class="heading mb-3"><Compass />路线取舍与说明</h2>
+      <ul class="list-disc space-y-2 pl-5 text-[13px] leading-relaxed">
+        <li v-for="reason in tradeoffs" :key="reason">{{ reason }}</li>
+      </ul>
     </div>
     <div v-if="suggestions.length">
       <h2 class="heading mb-3"><Compass />出行建议</h2>

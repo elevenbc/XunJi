@@ -132,7 +132,7 @@ export interface WeatherInfo {
 export interface TripPlan {
   scope?: string
   route_mode?: string
-  planning_brief?: Record<string, unknown> | null
+  planning_brief?: (Record<string, unknown> & { tradeoffs?: string[] }) | null
   focus_notes?: string
   collection_notices?: string[]
   city: string
@@ -186,10 +186,14 @@ export type TripTaskStatus = 'processing' | 'completed' | 'failed'
 export type TripTaskStage =
   | 'submitted'
   | 'initializing'
+  | 'intent_analysis'
   | 'attraction_search'
+  | 'route_skeleton'
+  | 'accommodation_search'
   | 'weather_search'
   | 'hotel_search'
   | 'planning'
+  | 'plan_repair'
   | 'feasibility_check'
   | 'graph_building'
   | 'completed'

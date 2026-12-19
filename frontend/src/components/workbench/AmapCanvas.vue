@@ -23,9 +23,11 @@ const routes = computed(() => {
   if (!plan) return []
   return plan.days.flatMap((day, d) => {
     if (!all.value && d !== trip.selectedDayIndex) return []
-    const { startAnchor, endAnchor } = resolveDayEndpoints(plan, d)
-    const start = includeHotels.value && startAnchor?.kind === 'hotel' ? startAnchor : null
-    const end = includeHotels.value && endAnchor?.kind === 'hotel' ? endAnchor : null
+    const { startAnchor, endAnchor, startHotel, endHotel } = resolveDayEndpoints(plan, d)
+    const origin = startAnchor?.kind === 'hotel' ? startAnchor : startHotel
+    const destination = endAnchor?.kind === 'hotel' ? endAnchor : endHotel
+    const start = includeHotels.value ? origin : null
+    const end = includeHotels.value ? destination : null
     const shared = !!(start && end && start.position[0] === end.position[0] && start.position[1] === end.position[1])
     const stops = day.attractions.map((stop, i) => ({
       stop, d, i, id: d + ':' + i, position: stopPosition(stop.location),
@@ -34,8 +36,8 @@ const routes = computed(() => {
     const path = points.map(p => p.position)
     const fullPath = [...(start ? [start.position] : []), ...path, ...(end ? [end.position] : [])]
     return [{
-      d, day, stops, points, path, fullPath, start, end, shared,
-      hasHotel: startAnchor?.kind === 'hotel' || endAnchor?.kind === 'hotel',
+      d, day, stops, points, path, fullPath, start, end, shared, startAnchor, endAnchor,
+      hasHotel: !!(origin || destination),
       color: DAY_COLORS[d % DAY_COLORS.length], city: day.city || plan.city,
     }]
   })
@@ -48,8 +50,8 @@ const chain = computed(() => {
   const route = routes.value[0]
   if (!route || all.value) return []
   const labels = route.stops.map(s => s.stop.name)
-  const start = route.day.start_anchor || route.start?.label
-  const end = route.day.end_anchor || route.end?.label
+  const start = route.startAnchor?.kind === 'label' ? route.startAnchor.label : route.start?.label
+  const end = route.endAnchor?.kind === 'label' ? route.endAnchor.label : route.end?.label
   if (start && start !== labels[0]) labels.unshift(start)
   if (end && end !== labels[labels.length - 1]) labels.push(end)
   return labels
@@ -137,8 +139,8 @@ function routeMarkers(route: Route) {
   const prefix = all.value ? 'D' + (d + 1) + '·' : ''
   const markers = points.map(({ id, i, position }, n) => {
     let label = prefix + (i + 1)
-    if (!all.value && !start && n === 0) label = '起·' + (i + 1)
-    else if (!all.value && !end && n === points.length - 1 && n > 0) label = '终·' + (i + 1)
+    if (!all.value && !start && route.startAnchor?.kind !== 'label' && n === 0) label = '起·' + (i + 1)
+    else if (!all.value && !end && route.endAnchor?.kind !== 'label' && n === points.length - 1 && n > 0) label = '终·' + (i + 1)
     return makeMarker(position, label, all.value ? color : '#0d9488', () => {
       if (trip.selectedAttractionKey === id) focus()
       else trip.selectAttraction(d, i)
@@ -253,7 +255,7 @@ onUnmounted(() => {
     <nav v-if="all" aria-label="全程路线图例" class="flex shrink-0 flex-wrap items-center gap-2">
       <button v-for="route in routes" :key="route.d" class="chip text-xs" @click="selectDay(route.d)">
         <span class="size-2.5 rounded-full" :style="{ backgroundColor: route.color }"></span>
-        Day {{ route.d + 1 }} {{ route.city }}
+        Day {{ route.d + 1 }} {{ route.day.zone || route.city }}
       </button>
       <span class="muted flex shrink-0 items-center gap-1.5 text-xs"><span class="w-5 border-t-2 border-dashed border-slate-500"></span>跨日衔接</span>
     </nav>
@@ -265,6 +267,9 @@ onUnmounted(() => {
         {{ label }}
       </li>
     </ol>
+    <p v-if="!all && (routes[0]?.day.zone || routes[0]?.day.overnight_zone)" class="muted text-xs">
+      {{ routes[0]?.day.zone }} <span v-if="routes[0]?.day.overnight_zone"> · 夜宿 {{ routes[0].day.overnight_zone }}</span>
+    </p>
     <div class="relative min-h-[380px] flex-1 overflow-hidden rounded-xl bg-(--canvas)">
       <div ref="canvas" class="h-full w-full" style="width: 100%; height: 100%" aria-label="高德地图" />
       <div v-if="!key || failed || !pointCount" class="absolute inset-0 overflow-auto bg-(--canvas) p-4">

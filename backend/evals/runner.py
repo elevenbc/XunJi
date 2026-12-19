@@ -21,13 +21,20 @@ from loguru import logger
 
 from app import config
 from app.models.schemas import POIInfo, TripPlan
-from app.planner.pipeline import DomesticTripPlanner
+with redirect_stdout(StringIO()):
+    # The optional signing module prints a startup banner on first import.
+    from app.planner.pipeline import DomesticTripPlanner
+    from app.services import xhs_service
+from app.planner.candidates import CandidateRegistry
+from app.planner.critic import check_plan_violations
+from app.planner.intent import build_rule_brief
 from app.planner.route_optimizer import compute_plan_distance_km
 from app.services import domestic_trip_service as domestic
 from app.services.day_replanner import replan_day
 from app.services.llm_service import LLMResponse
 from app.storage.knowledge_repository import KnowledgeRepository
-from .scenarios import SCENARIOS, EvalScenario, Stop
+from .scenarios import SCENARIOS, STAGED_SCENARIOS, EvalScenario, Stop
+from .staged import evaluate_staged
 
 
 @contextmanager
@@ -86,6 +93,8 @@ class FixtureMaps:
         return self.case.forecasts(city)
 
     async def asearch_poi(self, keywords, city, limit):
+        if self.case.no_cookie and keywords.endswith(" 景点"):
+            return self.search_poi(keywords, city)
         return []  # No hotel recommendation.
 
     def search_poi(self, keywords, city):
@@ -140,11 +149,31 @@ def _grounded(plan: TripPlan, maps: FixtureMaps) -> bool:
     return True
 
 
-async def _evaluate(case: EvalScenario, repository: KnowledgeRepository) -> dict:
-    # The optional signing module prints a startup banner on first import.
-    with redirect_stdout(StringIO()):
-        from app.services import xhs_service
+def _quality(case, plan, metrics):
+    request = case.request()
+    brief = build_rule_brief(request)
+    hubs = [(brief.origin_hub, plan.days[0].start_anchor), (brief.destination_hub, plan.days[-1].end_anchor)]
+    issues = Counter(v.code for v in check_plan_violations(
+        plan, request, brief, None, CandidateRegistry(allow_shopping="购物" in brief.activities)))
+    goals = set(brief.priority_spots + brief.activities)
+    return dict(endpoints=sum(bool(hub) for hub, _ in hubs), matched=sum(hub == actual for hub, actual in hubs if hub),
+                goals=len(goals), addressed=len(goals)-issues["UNADDRESSED_FOCUS"],
+                stops=sum(len(d.attractions) for d in plan.days), junk=issues["JUNK_POI"],
+                duplicates=issues["DUPLICATE_STOP"], critic=int(metrics.critic_triggered),
+                fixed=int(metrics.critic_fixes > 0 and not metrics.violations_after))
 
+
+async def _evaluate(case: EvalScenario, repository: KnowledgeRepository) -> dict:
+    if case.itinerary:
+        checks, plan, metrics = await evaluate_staged(case, repository)
+        quality = _quality(case, plan, metrics)
+        checks["endpoints"] = quality["matched"] == quality["endpoints"]
+        checks["intent"] = quality["addressed"] == quality["goals"]
+        checks["clean"] = quality["junk"] == quality["duplicates"] == 0
+        before = metrics.route_distance_before_km
+        return dict(passed=all(checks.values()), checks=checks, quality=quality, warnings=[],
+                    graph_rag_hits=metrics.graph_rag_hits, before_km=before, after_km=metrics.route_distance_after_km,
+                    reduction_pct=round(metrics.route_saved_km * 100 / before, 2) if before else 0.0)
     maps, model = FixtureMaps(case), FixtureModel(case)
     maps.seed(repository)
     planner = DomesticTripPlanner(model, maps, repository)
@@ -212,13 +241,14 @@ async def _evaluate(case: EvalScenario, repository: KnowledgeRepository) -> dict
                 and stops[2].name == case.replacement.name and revised.days[1:] == plan.days[1:]
             )
         return {"passed": all(checks.values()), "checks": checks, "warnings": warnings,
+                "quality": _quality(case, plan, metrics),
                 "graph_rag_hits": metrics.graph_rag_hits, "before_km": before, "after_km": after,
                 "reduction_pct": round(metrics.route_saved_km * 100 / before, 2) if before else 0.0}
 
 
-async def _run():
+async def _run(cases):
     results = []
-    for case in SCENARIOS:
+    for case in cases:
         started = perf_counter()
         row = {"id": case.id, "title": case.title}
         try:
@@ -231,12 +261,19 @@ async def _run():
     return results
 
 
-def run_benchmark() -> dict:
-    """Rates for warnings and weather use only cases with an explicit target."""
-    rows = asyncio.run(_run())
+def run_benchmark(*, include_staged=False) -> dict:
+    """Preserve the historical twelve-case API. The CLI runs both suites."""
+    cases = SCENARIOS + STAGED_SCENARIOS if include_staged else SCENARIOS
+    rows = asyncio.run(_run(cases))
+    totals = Counter()
+    for row in rows:
+        totals.update(row.get("quality", {}))
+
+    def ratio(hits, eligible):
+        return totals[hits] / totals[eligible] if totals[eligible] else 0.0
 
     def rate(key, eligible=lambda case: True):
-        hits = [bool(row["checks"].get(key)) for case, row in zip(SCENARIOS, rows) if eligible(case)]
+        hits = [bool(row["checks"].get(key)) for case, row in zip(cases, rows) if eligible(case)]
         return sum(hits) / len(hits) if hits else 0.0
 
     def average(key):
@@ -246,6 +283,9 @@ def run_benchmark() -> dict:
     return {"summary": {
         "total_scenarios": len(rows), "passed_scenarios": sum(row["passed"] for row in rows),
         "json_valid_rate": rate("json_valid"), "evidence_grounded_rate": rate("evidence_grounded"),
+        "endpoint_satisfaction_rate": ratio("matched", "endpoints"), "focus_coverage_rate": ratio("addressed", "goals"),
+        "junk_poi_rate": ratio("junk", "stops"), "duplicate_stop_rate": ratio("duplicates", "stops"),
+        "critic_success_rate": ratio("fixed", "critic"), "quality_counts": dict(totals),
         "conflict_detection_rate": rate("conflict_detected", lambda c: c.expected_warning),
         "graphrag_weather_hit_rate": rate("graphrag_weather_hit", lambda c: c.rainy_indoor),
         "avg_distance_before_km": average("before_km"), "avg_distance_after_km": average("after_km"),
@@ -261,6 +301,10 @@ def format_markdown_report(report: dict) -> str:
         "| ---: | ---: | ---: | ---: | ---: |",
         f"| {s['json_valid_rate']:.1%} | {s['evidence_grounded_rate']:.1%} | {s['conflict_detection_rate']:.1%} "
         f"| {s['graphrag_weather_hit_rate']:.1%} | {s['avg_scenario_ms']:.1f} ms |", "",
+        "| 起终点满足 | 重点落实或解释 | 垃圾景点 | 无理由重复 | Critic 修复成功 |",
+        "| ---: | ---: | ---: | ---: | ---: |",
+        f"| {s['endpoint_satisfaction_rate']:.1%} | {s['focus_coverage_rate']:.1%} | {s['junk_poi_rate']:.1%} "
+        f"| {s['duplicate_stop_rate']:.1%} | {s['critic_success_rate']:.1%} |", "",
         "| 场景 | 结果 | 优化前 km | 优化后 km | 降幅 |", "| --- | --- | ---: | ---: | ---: |",
     ]
     for row in report["scenarios"]:
@@ -272,7 +316,7 @@ def format_markdown_report(report: dict) -> str:
                      f"| {row['reduction_pct']:.1f}% |")
     lines.extend([f"| **场景均值** | | **{s['avg_distance_before_km']:.2f}** | **{s['avg_distance_after_km']:.2f}** "
                   f"| **{s['avg_distance_reduction_pct']:.1f}%** |", "",
-                  "距离按每日景点间直线距离累计，不含城际交通。降幅按场景等权平均。告警和天气仅统计含对应目标的场景。"])
+                  "距离按每日景点及已知住宿点间直线距离累计。降幅按场景等权平均。告警和天气仅统计含对应目标的场景。"])
     return "\n".join(lines)
 
 
@@ -281,6 +325,6 @@ if __name__ == "__main__":
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     args = parser.parse_args()
     logger.remove()
-    report = run_benchmark()
+    report = run_benchmark(include_staged=True)
     print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else format_markdown_report(report))
     raise SystemExit(int(report["summary"]["passed_scenarios"] != report["summary"]["total_scenarios"]))

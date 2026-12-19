@@ -21,7 +21,7 @@ class GraphRAGContext:
     stats: dict = field(default_factory=dict)
 
 
-def _adverse_weather(forecasts: list) -> bool:
+def _adverse_weather(forecasts: list, snow_activity: bool = False) -> bool:
     for day in forecasts:
         if isinstance(day, str):
             text = day
@@ -29,6 +29,8 @@ def _adverse_weather(forecasts: list) -> bool:
             text = " ".join(str(value) for key, value in day.items() if key != "city")
         else:
             text = f"{getattr(day, 'day_weather', '')} {getattr(day, 'night_weather', '')}"
+        if snow_activity:
+            text = text.replace("雪", "")
         if any(word in text for word in ("雨", "雪", "雷", "台风", "沙尘")):
             return True
     return False
@@ -83,9 +85,17 @@ def _prompt(context: GraphRAGContext) -> str:
         if advice:
             tips.append(f"{name}：{advice}")
     lines = [f"{context.city}候选景点：" + "、".join(candidates)]
-    if context.paired_routes:
-        lines.append("高频顺路组合：" + "；".join(
-            f"{r['source']} ↔ {r['target']}（{edge_label(r)}）" for r in context.paired_routes))
+    nearby, mentions = [], []
+    for r in context.paired_routes:
+        label = f"{r['source']} ↔ {r['target']}"
+        if r["relation"] == "NEAR_BY" or r.get("nearby"):
+            nearby.append(f"{label}（{edge_label(r)}）")
+        else:
+            mentions.append(f"{label}（共现×{r['weight']:g}）")
+    if nearby:
+        lines.append("同城近邻 NEAR_BY · 高频顺路组合：" + "；".join(nearby))
+    if mentions:
+        lines.append("同篇攻略共现 PAIRED_WITH（可能跨区，需独立核验车程）：" + "；".join(mentions))
     if context.zone_clusters:
         lines.append("片区分布：" + "；".join(
             f"{zone}：{'、'.join(names)}" for zone, names in context.zone_clusters.items()))
@@ -106,7 +116,8 @@ def retrieve_city_subgraph(
     if not graph.pois or top_k_pois <= 0:
         return context
 
-    adverse = _adverse_weather(weather_forecasts or [])
+    snow_activity = bool(re.search(r"滑雪|赏雪|冰雪|玩雪|雪场|雪景|滑冰", " ".join([*(preferences or []), free_text])))
+    adverse = _adverse_weather(weather_forecasts or [], snow_activity)
     if adverse:
         context.weather_guidance = "天气含降水/恶劣天气，已优先召回室内/展馆类景点作为备选"
     prefs = {p.strip().casefold() for p in preferences or [] if p.strip()}
@@ -126,6 +137,7 @@ def retrieve_city_subgraph(
     for a, b, edge in graph.graph.subgraph(selected).edges(data=True):
         a, b = sorted((a, b))
         routes.append({"source": graph.pois[a]["name"], "target": graph.pois[b]["name"],
+                       "nearby": graph.graph.has_edge(a, b, "NEAR_BY"),
                        "relation": edge["relation"], "weight": edge["weight"],
                        "distance_km": edge.get("distance_km")})
     routes.sort(key=lambda r: (-r["weight"], r["source"], r["target"], r["relation"]))

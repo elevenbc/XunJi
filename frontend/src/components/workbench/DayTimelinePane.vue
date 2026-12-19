@@ -3,7 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { ArrowDown, BedDouble, CalendarDays, CloudSun, ListChecks, Sparkles, TrainFront, Utensils } from 'lucide-vue-next'
 import { useTripStore } from '@/stores/trip'
 import { errorMessage } from '@/services/errors'
-import { allowsEmptyDay, extractFocusTerms, matchesFocusTerms, mealNames, resolveDayEndpoints, sourceLink } from '@/utils/tripDetails'
+import { allowsEmptyDay, cityKey, extractFocusTerms, matchesFocusTerms, mealNames, resolveDayEndpoints, sourceLink } from '@/utils/tripDetails'
 import type { Attraction } from '@/types'
 import AttractionCard from './AttractionCard.vue'
 import SourceList from './SourceList.vue'
@@ -51,7 +51,7 @@ const summary = computed(() => {
 const forecast = computed(() => {
   const matches = trip.draftPlan?.weather_info.filter(w => w.date === day.value?.date)
   const city = day.value?.city || trip.draftPlan?.city
-  return matches?.find(w => w.city === city) ?? matches?.find(w => !w.city)
+  return matches?.find(w => w.city === city) ?? matches?.find(w => cityKey(w.city) === cityKey(city)) ?? matches?.find(w => !w.city)
 })
 const panel = ref<HTMLElement>()
 const instruction = ref('')
@@ -133,7 +133,8 @@ async function run(replan: boolean) {
           <span class="muted ml-auto text-xs">{{ day.is_transfer_day && (!day.day_type || day.day_type === 'sightseeing') ? '转场日' : dayLabels[day.day_type || 'sightseeing'] }} · {{ day.attractions.length }} 个景点</span>
         </div>
         <p v-if="day.zone || day.overnight_zone" class="text-[13px]">
-          {{ day.zone }}<span v-if="day.overnight_zone" class="ml-2">夜宿 {{ day.overnight_zone }}</span>
+          {{ day.city }}<span v-if="day.zone && day.zone !== day.city"> · {{ day.zone }}</span>
+          <span v-if="day.overnight_zone" class="ml-2">夜宿 {{ day.overnight_zone }}</span>
         </p>
         <p v-if="day.transfer_info" class="accent">{{ day.transfer_info }}</p>
         <p v-if="day.description" class="muted text-[13px]">{{ day.description }}</p>
@@ -205,7 +206,7 @@ async function run(replan: boolean) {
             <span class="grid size-8 shrink-0 place-items-center rounded-full bg-[#4f46e5] font-bold text-white">终</span>
             <div>
               <strong class="mr-2 text-indigo-700 dark:text-indigo-300">{{ stay && !day.end_anchor ? '返程入住' : '当日结束点' }}</strong>
-              {{ day.end_anchor || stay || day.overnight_zone || endpoints?.endAnchor?.label }}
+              {{ day.end_anchor || day.overnight_zone || stay || endpoints?.endAnchor?.label }}
               <p v-if="!day.end_anchor && day.hotel?.address" class="muted mt-1 text-xs">{{ day.hotel.address }}</p>
             </div>
           </div>
@@ -214,7 +215,7 @@ async function run(replan: boolean) {
       <div class="mt-4 grid gap-3 sm:grid-cols-2">
         <article class="panel space-y-2 p-4 sm:p-4">
           <h3 class="heading text-base"><BedDouble />当日住宿</h3>
-          <p>{{ day.hotel?.name || day.accommodation || '待安排' }}</p>
+          <p>{{ day.hotel?.name || day.overnight_zone || day.accommodation || (day.day_type === 'departure' ? '返程日无需住宿' : '待安排') }}</p>
           <p class="muted text-xs">{{ day.hotel?.address }} {{ day.hotel?.price_range }}</p>
         </article>
         <article class="panel space-y-2 p-4 sm:p-4">

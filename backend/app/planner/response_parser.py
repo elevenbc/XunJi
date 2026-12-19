@@ -169,6 +169,10 @@ def _validate(data, request: TripRequest) -> TripPlan:
 
 
 def parse_trip_plan(raw_response: str, request: TripRequest) -> TripPlan:
+    return _validate(parse_json_object(raw_response), request)
+
+
+def parse_json_object(raw_response: str) -> dict:
     fenced = re.search(r"```(?:json)?\s*(\{.*?)```", raw_response, re.I | re.S)
     if fenced:
         raw_response = fenced.group(1)
@@ -185,7 +189,8 @@ def parse_trip_plan(raw_response: str, request: TripRequest) -> TripPlan:
             data, _ = decoder.raw_decode(text)
         except json.JSONDecodeError:
             continue
-        return _validate(data, request)
+        if isinstance(data, dict):
+            return data
     raise ValueError("行程 JSON 解析失败，请重试或缩短行程。")
 
 

@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from ..models.schemas import Location, POIInfo
-from ..services.geo import is_domestic
+from ..services.geo import haversine_meters, is_domestic
 from ..storage.knowledge_repository import merge_sources, normalize_city
 
 Role = Literal["attraction", "hotel", "meal", "hub", "other"]
@@ -72,6 +72,9 @@ class POICandidate:
     candidate_id: str = ""
     name_zh: str = ""
     cityname: str = ""
+    address: str = ""
+    zones: list[str] = field(default_factory=list)
+    meal_types: list[str] = field(default_factory=list)
 
 
 class CandidateRegistry:
@@ -98,9 +101,24 @@ class CandidateRegistry:
         existing = self._amap_ids.get((item.role, item.poi_id))
         if not existing and len(same) == 1:
             existing = same[0]
+        if not existing and item.location and item.role == "attraction":
+            # Province guides and local searches may index the same site under different regions.
+            nearby = [c for c in matches if c.location and not (item.poi_id and c.poi_id)
+                      and haversine_meters((item.location.longitude, item.location.latitude),
+                                           (c.location.longitude, c.location.latitude)) <= 500]
+            if len(nearby) == 1 and (item.poi_id or nearby[0].poi_id):
+                existing = nearby[0]
         if existing:
             existing.cityname = item.cityname or existing.cityname
+            if item.address and (item.poi_id or not existing.address):
+                existing.address = item.address
+            existing.zones = list(dict.fromkeys(existing.zones + item.zones))
+            existing.meal_types = list(dict.fromkeys(existing.meal_types + item.meal_types))
             existing.sources = merge_sources(existing.sources, item.sources)
+            if item.poi_id and not existing.poi_id:
+                existing.aliases = _names(existing)
+                existing.name = item.name
+                existing.name_zh = item.name_zh or item.name
             if item.location and (item.poi_id or not existing.location):
                 existing.location = item.location
             existing.poi_id = item.poi_id or existing.poi_id
@@ -124,6 +142,7 @@ class CandidateRegistry:
         return self.register(POICandidate(
             name=name, name_zh=data.get("name_zh", name), region=region, role=data.get("role", "attraction"),
             cityname=data.get("cityname") or "", poi_id=data.get("poi_id", ""),
+            address=data.get("address") or "", zones=data.get("zones", []), meal_types=data.get("meal_types", []),
             sources=data.get("sources", []), aliases=data.get("aliases", []),
             location=Location.model_validate(location) if location else None,
         ))
@@ -149,4 +168,4 @@ def amap_evidence(hit: POIInfo, now: str) -> dict:
     source = {"kind": "amap", "title": f"高德地图 · {hit.name}", "fetched_at": now,
               "url": f"https://www.amap.com/detail/{hit.id}" if hit.id else ""}
     return {"name_zh": hit.name, "poi_id": hit.id, "cityname": hit.cityname,
-            "sources": [source], "location": hit.location.model_dump()}
+            "address": hit.address, "sources": [source], "location": hit.location.model_dump()}

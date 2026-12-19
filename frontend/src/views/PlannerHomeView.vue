@@ -12,15 +12,19 @@ import { useKnowledgeStore } from '@/stores/knowledge'
 import { generateTripPlan, resumeTripPlan, type GenerateTripPlanOptions } from '@/services/api'
 import { errorMessage } from '@/services/errors'
 import { cacheTrip, pendingForm, pendingTaskId, rememberTask } from '@/platform/tripSession'
-import type { TripFormData } from '@/types'
+import type { TripFormData, TripTaskStage } from '@/types'
 
 defineEmits<{ 'open-settings': [] }>()
 const trip = useTripStore()
 const knowledge = useKnowledgeStore()
 const router = useRouter()
-const steps = ['并发采集与图谱召回', '路线规划', '防折返与开放时间核验', '构建语义图谱']
-const step = computed(() => ['planning', 'feasibility_check', 'graph_building', 'completed']
-  .indexOf(trip.activeTask?.stage ?? 'submitted') + 1)
+const steps = ['分析需求与采集攻略', '核验车程与拆分路线', '查询住宿、餐饮与天气', '编排每日行程', '核验路线与开放时间', '构建语义图谱']
+const stageStep: Record<TripTaskStage, number> = {
+  submitted: 0, initializing: 0, intent_analysis: 0, attraction_search: 0,
+  route_skeleton: 1, accommodation_search: 2, weather_search: 2, hotel_search: 2,
+  planning: 3, plan_repair: 4, feasibility_check: 4, graph_building: 5, completed: steps.length, failed: 0,
+}
+const step = computed(() => stageStep[trip.activeTask?.stage ?? 'submitted'] ?? 0)
 const counts = computed(() => [
   [knowledge.cities.length, '城市'],
   [knowledge.cities.reduce((sum, item) => sum + item.poi_count, 0), '景点 POI'],
@@ -52,10 +56,13 @@ async function generate(payload?: TripFormData) {
       rememberTask(pending, lastRequest)
     },
     onTaskEvent(event) {
+      if (signal.aborted) return
       if (event.status === 'failed') {
         pending = ''
         rememberTask()
-      } else trip.activeTask = { stage: event.stage, progress: event.progress, message: event.message }
+      } else if (stageStep[event.stage] >= step.value && event.progress >= (trip.activeTask?.progress ?? 0)) {
+        trip.activeTask = { stage: event.stage, progress: event.progress, message: event.message }
+      }
     },
   }
   try {

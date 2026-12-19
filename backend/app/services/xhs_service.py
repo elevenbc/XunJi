@@ -48,6 +48,9 @@ class CityEvidence(dict):
     """城市采集提示独立于按景点名索引的证据，不写入搜索缓存。"""
 
     notice = ""
+    geocoder = None
+    search_poi = None
+    usage = None
 
 
 # ============ Cookie 处理 ============
@@ -420,7 +423,8 @@ def _merge_candidates(text: str, collected: dict, local: list[dict], evidence: d
 
 
 def _amap_candidates(city: str, keywords: str, evidence: dict) -> str:
-    hits = get_amap_service().search_poi(f"{keywords} 景点", city)
+    search = getattr(evidence, "search_poi", None) or get_amap_service().search_poi
+    hits = search(f"{keywords} 景点", city)
     now = datetime.now(timezone.utc).isoformat()
     candidates = []
     for hit in hits:
@@ -449,7 +453,9 @@ def search_xhs_attractions(city: str, keywords: str, language: str = "zh", evide
     if (get_settings().xhs_cookie or "").strip():
         try:
             notes = _fetch_notes(city, keywords)
-            result = ingest_notes_into_kb(city, notes, repository=repository, keywords=keywords, lightweight=True)
+            result = ingest_notes_into_kb(city, notes, repository=repository, keywords=keywords, lightweight=True,
+                                          geocoder=getattr(evidence, "geocoder", None),
+                                          on_response=getattr(evidence, "usage", None))
             if result["pois"]:
                 text = _format_candidates(result["pois"], result["evidence"])
                 repository.set_search_cache(city, keywords, text, result["evidence"], ttl_days=14)

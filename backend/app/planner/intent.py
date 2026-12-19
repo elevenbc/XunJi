@@ -163,7 +163,7 @@ def build_rule_brief(request: TripRequest) -> PlanningBrief:
     ))
 
 
-async def parse_planning_intent(request: TripRequest, llm=None) -> PlanningBrief:
+async def parse_planning_intent(request: TripRequest, llm=None, *, on_response=None) -> PlanningBrief:
     """Only accept additional entities copied from the user's text. Never override explicit routing."""
     brief = build_rule_brief(request)
     text = (request.free_text_input or "").strip()
@@ -176,6 +176,8 @@ async def parse_planning_intent(request: TripRequest, llm=None) -> PlanningBrief
     ]
     try:
         response = await asyncio.wait_for(llm.ainvoke(messages, temperature=0, max_tokens=768), 8)
+        if on_response:
+            on_response(response)
         data = json.loads(response.content)
         enriched = brief.model_copy(deep=True)
         for key in ("priority_spots", "requested_spots", "activities", "exclusions"):

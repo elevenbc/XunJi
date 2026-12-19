@@ -45,14 +45,25 @@ class EvalScenario:
     malformed: bool = False
     expect_cluster: bool = False
     expect_saving: bool = False
+    itinerary: tuple[tuple[str, str, str, str], ...] = ()  # city, zone, base, type
+    notes: str = ""
+    duplicate: bool = False
+    snow: bool = False
 
     def city_at(self, index):
+        if self.itinerary:
+            return self.itinerary[index][0]
         return self.transfer[1] if self.transfer and index >= self.transfer[0] else self.city
 
     def date_at(self, index):
         return (self.start + timedelta(days=index)).isoformat()
 
     def request(self):
+        if self.itinerary:
+            return TripRequest(city=self.city, travel_days=len(self.days), start_date=self.date_at(0),
+                               end_date=self.date_at(len(self.days)-1), preferences=[self.preference],
+                               scope="province" if self.city == "新疆" else "city", free_text_input=self.notes,
+                               transportation="自驾" if self.city == "新疆" else "公共交通", accommodation="酒店")
         cities = (self.city_at(i) for i in range(len(self.days)))
         return TripRequest(
             cities=[{"city": city, "days": len(list(group))} for city, group in groupby(cities)],
@@ -169,4 +180,28 @@ SCENARIOS = (
          Stop("太平老街", 112.971, 28.194)),
         (Stop("湖南博物院", 112.994, 28.218), Stop("烈士公园", 112.998, 28.217)),
     ), replacement=Stop("坡子街", 112.971, 28.191)),
+)
+
+
+HUB = "乌鲁木齐天山机场"
+STAGED_SCENARIOS = (
+    EvalScenario("xinjiang_winter_loop", "新疆冬季九天自驾与落脚点召回", "新疆", "雪景", (
+        (), (), (Stop("禾木村", 87.44, 48.57), Stop("吉克普林滑雪场", 87.5, 48.58)),
+        (Stop("喀纳斯月亮湾", 87.05, 48.66), Stop("白哈巴村", 86.78, 48.69)),
+        (Stop("喀纳斯湖", 87.04, 48.80),), (), (Stop("赛里木湖", 81.18, 44.60),), (), (),
+    ), start=date(2026, 12, 29), notes=f"{HUB}为起终点，重点喀纳斯和赛里木湖，想去禾木、白哈巴，体验滑雪，不要购物",
+        itinerary=(
+            ("乌鲁木齐", "市区", "乌鲁木齐", "arrival"), ("阿勒泰地区", "布尔津", "布尔津", "transfer"),
+            ("阿勒泰地区", "禾木", "禾木", "mixed"), ("阿勒泰地区", "喀纳斯", "贾登峪", "mixed"),
+            ("阿勒泰地区", "喀纳斯", "布尔津", "mixed"), ("克拉玛依", "克拉玛依", "克拉玛依", "transfer"),
+            ("博乐", "赛里木湖", "博乐", "mixed"), ("乌鲁木齐", "乌鲁木齐", "乌鲁木齐", "transfer"),
+            ("乌鲁木齐", "机场", "", "departure"),
+        )),
+    EvalScenario("duplicate_patch", "跨日重复景点的局部替换", "北京", "历史", (
+        (Stop("故宫博物院", 116.397, 39.918),), (Stop("景山公园", 116.397, 39.925),),
+    ), itinerary=(("北京", "东城", "东城", "sightseeing"), ("北京", "东城", "", "departure")),
+        notes="北京南站为起终点", duplicate=True),
+    EvalScenario("snow_graph", "雪天滑雪召回与跨区共现", "阿勒泰", "滑雪", (
+        (Stop("将军山滑雪场", 88.15, 47.88),),
+    ), start=date(2026, 12, 29), itinerary=(("阿勒泰", "将军山", "", "sightseeing"),), snow=True),
 )
