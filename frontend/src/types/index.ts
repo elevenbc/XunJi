@@ -10,6 +10,20 @@ export interface Location {
   latitude: number
 }
 
+export interface POIInfo {
+  id: string
+  name: string
+  type: string
+  address: string
+  location: Location
+  tel?: string | null
+  adcode?: string | null
+  typecode?: string | null
+  cityname?: string | null
+  adname?: string | null
+  pname?: string | null
+}
+
 export interface Attraction {
   name: string
   address: string
@@ -54,6 +68,8 @@ export interface Meal {
   address?: string
   location?: Location
   description?: string
+  poi_id?: string | null
+  sources?: SourceReference[]
   estimated_cost?: number
 }
 
@@ -65,6 +81,8 @@ export interface Hotel {
   rating: string
   distance: string
   type: string
+  poi_id?: string | null
+  sources?: SourceReference[]
   estimated_cost?: number
 }
 
@@ -81,6 +99,11 @@ export interface DayPlan {
   date: string
   day_index: number
   city?: string
+  day_type?: 'sightseeing' | 'transfer' | 'mixed' | 'arrival' | 'departure' | 'rest'
+  zone?: string
+  overnight_zone?: string
+  start_anchor?: string | null
+  end_anchor?: string | null
   is_transfer_day?: boolean
   transfer_info?: string
   description: string
@@ -107,6 +130,9 @@ export interface WeatherInfo {
 }
 
 export interface TripPlan {
+  scope?: string
+  route_mode?: string
+  planning_brief?: Record<string, unknown> | null
   focus_notes?: string
   collection_notices?: string[]
   city: string
@@ -120,6 +146,8 @@ export interface TripPlan {
 }
 
 export interface TripFormData {
+  scope?: 'auto' | 'city' | 'province' | 'region'
+  route_mode?: 'auto' | 'strict_stays' | 'regional_loop'
   city: string
   cities?: CityStay[]
   start_date: string

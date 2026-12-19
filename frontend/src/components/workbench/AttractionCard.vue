@@ -11,6 +11,7 @@ const props = defineProps<{
   stop: Attraction
   index: number
   count: number
+  allowEmpty?: boolean
   dayIndex: number
   city?: string
   active: boolean
@@ -140,7 +141,7 @@ function drop(event: DragEvent) {
         </button>
         <button class="icon-btn" title="上移" :disabled="index === 0" @click="emit('edit', { type: 'move', index, to: index - 1 })"><ArrowUp :size="16" /></button>
         <button class="icon-btn" title="下移" :disabled="index === count - 1" @click="emit('edit', { type: 'move', index, to: index + 1 })"><ArrowDown :size="16" /></button>
-        <button class="icon-btn hover:text-rose-600" title="删除" :disabled="count <= 1" @click="emit('edit', { type: 'delete', index })"><Trash2 :size="16" /></button>
+        <button class="icon-btn hover:text-rose-600" title="删除" :disabled="count <= 1 && !allowEmpty" @click="emit('edit', { type: 'delete', index })"><Trash2 :size="16" /></button>
       </div>
     </fieldset>
   </article>

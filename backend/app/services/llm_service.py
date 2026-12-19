@@ -1,4 +1,4 @@
-"""同步文本接口与带用量统计的异步 LLM 接口。"""
+"""统一同步、异步 LLM 响应与用量统计，保留纯文本调用接口。"""
 
 import inspect
 import os
@@ -29,6 +29,13 @@ class LLMResponse:
     total_tokens: int = 0
     latency_ms: int = 0
     model: str = ""
+    finish_reason: str = ""
+    reasoning_tokens: int = 0
+
+
+def _count(usage, key: str) -> int:
+    value = usage.get(key) if isinstance(usage, dict) else getattr(usage, key, None)
+    return value if isinstance(value, int) else 0
 
 
 class _LLM:
@@ -50,6 +57,9 @@ class _LLM:
 
     def __call__(self, messages, **kwargs) -> str:
         return self.invoke(messages, **kwargs)
+
+    def invoke(self, messages, **kwargs) -> str:
+        return self.invoke_with_meta(messages, **kwargs).content
 
     async def ainvoke_text(self, messages, **kwargs) -> str:
         return (await self.ainvoke(messages, **kwargs)).content
@@ -90,34 +100,54 @@ class AnthropicLLM(_LLM):
     def _text(response) -> str:
         return "".join(block.text for block in response.content if hasattr(block, "text"))
 
-    def invoke(self, messages, **kwargs) -> str:
+    def invoke_with_meta(self, messages, **kwargs) -> LLMResponse:
         create = self._client.messages.create
-        return self._text(create(**self._params(create, messages, **kwargs)))
+        params = self._params(create, messages, **kwargs)
+        started = perf_counter()
+        return self._response(create(**params), started, params["model"])
 
     async def ainvoke(self, messages, *, temperature=0.7, max_tokens=None, timeout=None,
                       response_format=None, **kwargs) -> LLMResponse:
         create = self._async_client.messages.create
         params = self._params(create, messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout, **kwargs)
         started = perf_counter()
-        response = await create(**params)
+        return self._response(await create(**params), started, params["model"])
+
+    def _response(self, response, started, model):
         usage = getattr(response, "usage", None)
-        prompt = getattr(usage, "input_tokens", 0) or 0
-        completion = getattr(usage, "output_tokens", 0) or 0
+        prompt = _count(usage, "input_tokens")
+        completion = _count(usage, "output_tokens")
         return LLMResponse(
             content=self._text(response), prompt_tokens=prompt, completion_tokens=completion,
             total_tokens=prompt + completion, latency_ms=round((perf_counter() - started) * 1000),
-            model=getattr(response, "model", None) or params["model"],
+            model=getattr(response, "model", None) or model,
+            finish_reason=getattr(response, "stop_reason", "") or "",
         )
 
 
 class DirectOpenAILLM(_LLM):
     provider = "openai-compatible"
 
-    def invoke(self, messages, **kwargs) -> str:
+    def invoke_with_meta(self, messages, **kwargs) -> LLMResponse:
         kwargs.setdefault("model", self.model)
         kwargs.setdefault("temperature", 0.7)
-        response = self._client.chat.completions.create(messages=messages, **kwargs)
-        return response.choices[0].message.content or ""
+        create = self._client.chat.completions.create
+        started = perf_counter()
+        try:
+            response = create(messages=messages, **kwargs)
+        except Exception as exc:
+            if "response_format" not in kwargs or not self._format_rejected(exc):
+                raise
+            kwargs.pop("response_format")
+            response = create(messages=messages, **kwargs)
+        return self._response(response, started, kwargs["model"])
+
+    @staticmethod
+    def _format_rejected(exc):
+        message = str(exc).lower()
+        return isinstance(exc, BadRequestError) or ("response_format" in message and any(
+            word in message for word in ("unsupported", "not supported", "unknown", "unexpected", "invalid")
+        ))
 
     async def ainvoke(self, messages, *, temperature=0.7, max_tokens=None, timeout=None,
                       response_format=None, **kwargs) -> LLMResponse:
@@ -135,25 +165,30 @@ class DirectOpenAILLM(_LLM):
         try:
             response = await create(**params)
         except Exception as exc:
-            message = str(exc).lower()
-            unsupported = "response_format" in message and any(
-                word in message for word in ("unsupported", "not supported", "unknown", "unexpected", "invalid")
-            )
-            if response_format is None or not (isinstance(exc, BadRequestError) or unsupported):
+            if response_format is None or not self._format_rejected(exc):
                 raise
             logger.warning("Provider rejected response_format, retrying without it")
             params.pop("response_format")
             response = await create(**params)
 
+        return self._response(response, started, params["model"])
+
+    @staticmethod
+    def _response(response, started, model):
         usage = getattr(response, "usage", None)
-        prompt = getattr(usage, "prompt_tokens", 0) or 0
-        completion = getattr(usage, "completion_tokens", 0) or 0
+        prompt = _count(usage, "prompt_tokens")
+        completion = _count(usage, "completion_tokens")
+        details = (usage.get("completion_tokens_details") if isinstance(usage, dict)
+                   else getattr(usage, "completion_tokens_details", None))
+        choice = response.choices[0]
         return LLMResponse(
-            content=response.choices[0].message.content or "",
+            content=choice.message.content or "", finish_reason=getattr(choice, "finish_reason", "") or "",
+            reasoning_tokens=(_count(details, "reasoning_tokens") or _count(usage, "reasoning_tokens")
+                              or _count(response, "reasoning_tokens")),
             prompt_tokens=prompt, completion_tokens=completion,
-            total_tokens=getattr(usage, "total_tokens", None) or prompt + completion,
+            total_tokens=_count(usage, "total_tokens") or prompt + completion,
             latency_ms=round((perf_counter() - started) * 1000),
-            model=getattr(response, "model", None) or params["model"],
+            model=getattr(response, "model", None) or model,
         )
 
 

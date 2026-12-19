@@ -1,10 +1,14 @@
-import type { Attraction, Budget, Hotel, Location, SourceReference, TripPlan } from '@/types'
+import type { Attraction, Budget, DayPlan, Hotel, Location, SourceReference, TripPlan } from '@/types'
 
 export const sourceNames = { xhs: '小红书', amap: '高德核验', note: '导入攻略' }
 export const mealNames = { breakfast: '早餐', lunch: '午餐', dinner: '晚餐', snack: '小吃' }
 
-// Keep tokenization aligned with extract_focus_terms in planner/prompts.py.
-const focusFiller = /一定要|必须|重点|主要|希望|想要|优先|安排|多玩|深度|游览|游玩|偏向|最好|可以|一些|尽量|我们|这次|喜欢|参观|打卡|体验|品尝|以及|还有|然后|[一二两三四五六七八九十半\d]+天|带父母|带孩子|带老人|出行|每天|点后出发|[是的在去玩想要也请看吃逛]/g
+export function allowsEmptyDay(day: DayPlan) {
+  return !!day.is_transfer_day || ['transfer', 'arrival', 'departure', 'rest'].includes(day.day_type ?? '')
+}
+
+// Legacy plans have no structured intent, so infer focus terms from the original notes.
+const focusFiller = /其中|一定要|必须|重点|主要|希望|想要|优先|安排|多玩|深度|游览|游玩|偏向|最好|可以|一些|尽量|我们|这次|喜欢|参观|打卡|体验|品尝|以及|还有|然后|[一二两三四五六七八九十半\d]+天|带父母|带孩子|带老人|出行|每天|点后出发|[是的在去玩想要也请看吃逛]/g
 const priority = (text: string) => Number(/重点|优先|必须|一定要/.test(text))
 
 export function extractFocusTerms(focusNotes?: string): string[] {
@@ -60,15 +64,24 @@ function stopAnchor(stop?: Attraction) {
   return stop ? { kind: 'stop' as const, label: stop.name, address: stop.address, position: stopPosition(stop.location) } : null
 }
 
+function namedAnchor(label: string | null | undefined, fallback: ReturnType<typeof hotelAnchor | typeof stopAnchor>) {
+  if (!label?.trim() || fallback?.label === label) return fallback
+  // A named airport or station has no verified coordinates in a legacy plan.
+  return { kind: 'label' as const, label, address: '', position: null }
+}
+
 export function resolveDayEndpoints(plan: TripPlan, dayIndex: number) {
   const day = plan.days[dayIndex]
   if (!day) return { startAnchor: null, endAnchor: null }
   const previous = plan.days[dayIndex - 1]
   const sameCity = previous && (previous.city || plan.city) === (day.city || plan.city)
+  const loop = plan.route_mode === 'regional_loop' || plan.scope === 'province' || plan.scope === 'region'
   const current = hotelAnchor(day.hotel)
+  const origin = previous && (sameCity || loop || day.is_transfer_day || day.day_type === 'transfer')
+    ? hotelAnchor(previous.hotel) : null
   return {
-    startAnchor: (sameCity ? hotelAnchor(previous.hotel) : null) ?? current ?? stopAnchor(day.attractions[0]),
-    endAnchor: current ?? stopAnchor(day.attractions[day.attractions.length - 1]),
+    startAnchor: namedAnchor(day.start_anchor, origin ?? (day.attractions.length ? current ?? stopAnchor(day.attractions[0]) : null)),
+    endAnchor: namedAnchor(day.end_anchor, current ?? stopAnchor(day.attractions[day.attractions.length - 1])),
   }
 }
 

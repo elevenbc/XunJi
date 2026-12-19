@@ -48,8 +48,10 @@ const chain = computed(() => {
   const route = routes.value[0]
   if (!route || all.value) return []
   const labels = route.stops.map(s => s.stop.name)
-  if (route.start) labels.unshift(route.start.label)
-  if (route.end) labels.push(route.end.label)
+  const start = route.day.start_anchor || route.start?.label
+  const end = route.day.end_anchor || route.end?.label
+  if (start && start !== labels[0]) labels.unshift(start)
+  if (end && end !== labels[labels.length - 1]) labels.push(end)
   return labels
 })
 
@@ -170,7 +172,7 @@ function draw() {
   pins.clear()
   const markers = routes.value.flatMap(routeMarkers)
   let previous: Position | undefined
-  for (const { start, end, path, fullPath, color } of routes.value) {
+  for (const { start, end, path, fullPath, color, shared } of routes.value) {
     if (all.value && fullPath.length) {
       if (previous) line([previous, fullPath[0]], '#64748b', 'transfer')
       line(fullPath, color)
@@ -179,6 +181,8 @@ function draw() {
       if (start) line([start.position, path[0]], '#10b981', 'hotel')
       line(path, '#0d9488')
       if (end) line([path[path.length - 1], end.position], '#6366f1', 'hotel')
+    } else if (start && end && !shared) {
+      line(fullPath, '#64748b', 'transfer')
     }
   }
   if (markers.length) {

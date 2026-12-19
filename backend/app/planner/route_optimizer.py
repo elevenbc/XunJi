@@ -1,9 +1,10 @@
-"""Deterministic open paths. Hotels, meals and inter-city legs are not scored."""
+"""Deterministic paths with fixed hotel endpoints and conservative cross-day swaps."""
 
+import re
 from functools import cache, lru_cache
 from itertools import combinations, groupby, pairwise
 
-from ..models.schemas import Attraction, DayPlan, TripPlan
+from ..models.schemas import Attraction, DayPlan, Location, TripPlan
 from ..services.geo import haversine_meters, is_domestic
 
 
@@ -16,17 +17,41 @@ def _point(a: Attraction) -> tuple[float, float]:
     return a.location.longitude, a.location.latitude
 
 
-def compute_day_distance_km(day: DayPlan) -> float:
-    points = (_point(day.attractions[i]) for i in _valid_slots(day))
-    return round(sum(haversine_meters(a, b) for a, b in pairwise(points)) / 1000, 3)
+def _location_point(location: Location | None):
+    if location and is_domestic(location.longitude, location.latitude):
+        return location.longitude, location.latitude
+    return None
+
+
+def _hotel(day: DayPlan | None) -> Location | None:
+    return day.hotel.location if day and day.hotel else None
+
+
+def _path(day, start, end):
+    points = [_point(day.attractions[i]) for i in _valid_slots(day)]
+    if origin := _location_point(start):
+        points.insert(0, origin)
+    if destination := _location_point(end):
+        points.append(destination)
+    return points
+
+
+def _distance_meters(day, start, end=None):
+    points = _path(day, start, end or _hotel(day))
+    return sum(haversine_meters(a, b) for a, b in pairwise(points))
+
+
+def compute_day_distance_km(day: DayPlan, *, start_anchor: Location | None = None,
+                            end_anchor: Location | None = None) -> float:
+    return round(_distance_meters(day, start_anchor, end_anchor) / 1000, 3)
 
 
 def compute_plan_distance_km(plan: TripPlan) -> float:
-    return round(sum((compute_day_distance_km(day) for day in plan.days), 0.0), 3)
+    return round(sum((compute_day_distance_km(day, start_anchor=_hotel(plan.days[i - 1]) if i else None)
+                      for i, day in enumerate(plan.days)), 0.0), 3)
 
 
-def _distances(stops: list[Attraction]) -> list[list[float]]:
-    points = list(map(_point, stops))
+def _distances(points: list[tuple[float, float]]) -> list[list[float]]:
     matrix = [[0.0] * len(points) for _ in points]
     for i, j in combinations(range(len(points)), 2):
         matrix[i][j] = matrix[j][i] = haversine_meters(points[i], points[j])
@@ -85,23 +110,26 @@ def _heuristic(route, movable, distances):
     return best
 
 
-def optimize_day_order(day: DayPlan, *, min_saving_km: float = 0.3) -> tuple[DayPlan, bool]:
+def optimize_day_order(day: DayPlan, *, min_saving_km: float = 0.3,
+                       start_anchor: Location | None = None, end_anchor: Location | None = None) -> tuple[DayPlan, bool]:
     result = day.model_copy(deep=True)
     slots = _valid_slots(result)
     stops = [result.attractions[i] for i in slots]
-    movable = [i for i, stop in enumerate(stops) if not stop.locked]
+    # Fixed endpoints occupy non-movable slots, just like locked attractions.
+    offset = int(_location_point(start_anchor) is not None)
+    movable = [i + offset for i, stop in enumerate(stops) if not stop.locked]
     if len(movable) < 2:
         return result, False
 
-    distances = _distances(stops)
-    route = list(range(len(stops)))
+    distances = _distances(_path(result, start_anchor, end_anchor or _hotel(result)))
+    route = list(range(len(distances)))
     search = _exact if len(movable) <= 8 else _heuristic
     best = search(route, movable, distances)
     saved_m = round(_length(route, distances)) - round(_length(best, distances))
     if saved_m <= 0 or saved_m / 1000 < min_saving_km:
         return result, False
     for i in movable:
-        result.attractions[slots[i]] = stops[best[i]]
+        result.attractions[slots[i - offset]] = stops[best[i] - offset]
     result.schedule_stale = True
     return result, True
 
@@ -117,8 +145,8 @@ def _insert(route, stop, distances):
     return _length(route, distances) + extra, route[:position] + (stop,) + route[position:]
 
 
-def _cluster(days: list[DayPlan]) -> tuple[int, int]:
-    """Return swaps and the cost in meters of optimizing each original day alone."""
+def _cluster(days: list[DayPlan]) -> int:
+    """Propose cross-day swaps using open paths. The caller verifies anchored costs."""
     slots = [_valid_slots(day) for day in days]
     stops = []
     routes = []
@@ -127,8 +155,8 @@ def _cluster(days: list[DayPlan]) -> tuple[int, int]:
         stops.extend(day.attractions[i] for i in indices)
     active = [i for i, route in enumerate(routes) if route]
     if len(active) < 2:
-        return 0, 0
-    distances = _distances(stops)
+        return 0
+    distances = _distances(list(map(_point, stops)))
 
     # Share identical permutation suffixes across trial swaps (open-path DP).
     @lru_cache(maxsize=32768)
@@ -183,7 +211,6 @@ def _cluster(days: list[DayPlan]) -> tuple[int, int]:
         return best
 
     swaps = 0
-    baseline_m = sum(round(prepare(routes[i])[0]) for i in active)
     for _ in range(50):
         best = None
         gain = 0.0
@@ -202,7 +229,28 @@ def _cluster(days: list[DayPlan]) -> tuple[int, int]:
             if day.attractions[index] is not stops[stop]:
                 day.attractions[index] = stops[stop]
                 day.schedule_stale = True
-    return swaps, baseline_m
+    return swaps
+
+
+def _allow_cluster(plan: TripPlan, days: list[DayPlan]) -> bool:
+    brief = plan.planning_brief or {}
+    if (plan.route_mode == "regional_loop" or brief.get("route_mode") == "regional_loop"
+            or plan.scope in ("province", "region")):
+        return False
+    if re.search(r"自驾|环线|环游|驾车|driving", " ".join([
+        plan.focus_notes, str(brief.get("travel_mode", "")),
+        *(f"{day.transportation} {day.transfer_info or ''} {day.description}" for day in days),
+    ]), re.I):
+        return False
+    if any(len({getattr(day, key) for day in days}) > 1 for key in ("zone", "overnight_zone")):
+        return False
+    centers = []
+    for day in days:
+        points = [_point(day.attractions[i]) for i in _valid_slots(day)]
+        if not points or day.start_anchor or day.end_anchor:
+            return False
+        centers.append(tuple(sum(axis) / len(points) for axis in zip(*points)))
+    return all(haversine_meters(a, b) <= 40000 for a, b in combinations(centers, 2))
 
 
 def optimize_plan_routes(plan: TripPlan, *, min_saving_km: float = 0.3) -> tuple[TripPlan, dict]:
@@ -211,29 +259,37 @@ def optimize_plan_routes(plan: TripPlan, *, min_saving_km: float = 0.3) -> tuple
     before = compute_plan_distance_km(plan)
 
     def eligible_city(day):
-        if day.is_transfer_day or any(a.locked for a in day.attractions):
+        if day.day_type != "sightseeing" or day.is_transfer_day or any(a.locked for a in day.attractions):
             return None
         if not day.city and len(plan.cities) > 1:
             return None
         return day.city or plan.city
 
     def order_days(days):
-        return [optimize_day_order(day, min_saving_km=min_saving_km) for day in days]
+        return [optimize_day_order(day, min_saving_km=min_saving_km,
+                                   start_anchor=_hotel(plan.days[i - 1]) if i else None)
+                for i, day in enumerate(days, start=len(result.days))]
 
     swaps = reordered = 0
     for city, group in groupby(plan.days, key=eligible_city):
         originals = list(group)
         days = originals
-        count = baseline_m = 0
-        if city and len(days) >= 2:
+        count = 0
+        if city and len(days) >= 2 and _allow_cluster(plan, days):
             # Clustering only changes list membership and the day stale flag.
             days = [d.model_copy(update={"attractions": d.attractions.copy()}) for d in originals]
-            count, baseline_m = _cluster(days)
+            count = _cluster(days)
         ordered = order_days(days)
-        # The daily threshold can suppress a reversal assumed by the swap
-        # objective. Only keep swaps that beat the original optimized paths.
-        if count and sum(round(compute_day_distance_km(d) * 1000) for d, _ in ordered) >= baseline_m:
-            ordered, count = order_days(originals), 0
+        # The cluster search scores open paths. Reject a swap if the actual
+        # hotel-to-hotel cost would grow on even one day.
+        if count:
+            baseline = order_days(originals)
+            gains = []
+            for i, ((old, _), (new, _)) in enumerate(zip(baseline, ordered), start=len(result.days)):
+                anchor = _hotel(plan.days[i - 1]) if i else None
+                gains.append(_distance_meters(old, anchor) - _distance_meters(new, anchor))
+            if min(gains) < 0 or sum(gains) < max(1, min_saving_km * 1000):
+                ordered, count = baseline, 0
         swaps += count
         reordered += sum(changed for _, changed in ordered)
         result.days.extend(day for day, _ in ordered)

@@ -19,7 +19,8 @@ from loguru import logger
 
 from ..config import get_settings
 from ..storage.knowledge_repository import KnowledgeRepository, merge_sources
-from .amap_service import get_amap_service
+from ..planner.candidates import amap_evidence, is_attraction_poi
+from .amap_service import get_amap_service, parse_place_pois
 from .knowledge_ingestion import ExtractionError, ingest_notes_into_kb, poi_evidence
 from .xhs_sign.sign_util import generate_request_params, generate_x_b3_traceid, trans_cookies
 
@@ -277,10 +278,9 @@ def _geocode_amap_raw(address: str, city: str) -> Optional[dict]:
     try:
         resp = httpx.get("https://restapi.amap.com/v3/place/text", params=params, timeout=5, trust_env=False)
         data = resp.json()
-        if data.get("status") == "1" and data.get("pois"):
-            location = data["pois"][0]["location"]
-            lon, lat = location.split(",")
-            return {"longitude": float(lon), "latitude": float(lat)}
+        pois = parse_place_pois(data) if data.get("status") == "1" else []
+        if pois:
+            return pois[0].location.model_dump()
         info = str(data.get("info") or "")
         warning_key = (address, info)
         with _amap_geocode_warning_lock:
@@ -425,11 +425,9 @@ def _amap_candidates(city: str, keywords: str, evidence: dict) -> str:
     candidates = []
     for hit in hits:
         name = hit.name
-        if name in evidence:
+        if name in evidence or not is_attraction_poi(hit, allow_shopping="购物" in keywords):
             continue
-        source = {"kind": "amap", "title": f"高德地图 · {name}", "fetched_at": now,
-                  "url": f"https://www.amap.com/detail/{hit.id}" if hit.id else ""}
-        evidence[name] = {"name_zh": name, "sources": [source], "location": hit.location.model_dump()}
+        evidence[name] = amap_evidence(hit, now)
         candidates.append({"name": name, "category": hit.type or "景点", "address": hit.address})
     return _format_candidates(candidates, evidence)
 
@@ -451,7 +449,7 @@ def search_xhs_attractions(city: str, keywords: str, language: str = "zh", evide
     if (get_settings().xhs_cookie or "").strip():
         try:
             notes = _fetch_notes(city, keywords)
-            result = ingest_notes_into_kb(city, notes, repository=repository, keywords=keywords)
+            result = ingest_notes_into_kb(city, notes, repository=repository, keywords=keywords, lightweight=True)
             if result["pois"]:
                 text = _format_candidates(result["pois"], result["evidence"])
                 repository.set_search_cache(city, keywords, text, result["evidence"], ttl_days=14)

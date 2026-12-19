@@ -1,47 +1,27 @@
 """国内行程的结构约束与采集上下文。"""
 
-import re
+import json
 
 from ..models.schemas import POIInfo, TripRequest, WeatherInfo
-
-
-_FOCUS_FILLER = re.compile(
-    r"一定要|必须|重点|主要|希望|想要|优先|安排|多玩|深度|游览|游玩|偏向|最好|可以|一些|尽量|"
-    r"我们|这次|喜欢|参观|打卡|体验|品尝|以及|还有|然后|[一二两三四五六七八九十半\d]+天|"
-    r"带父母|带孩子|带老人|出行|每天|点后出发|[是的在去玩想要也请看吃逛]"
-)
-
-
-def extract_focus_terms(free_text: str) -> list[str]:
-    """与工作台保持一致。否定要求保留在原文中，不作为推荐关键词。"""
-    terms = {}
-    clauses = re.findall(r"[\u4e00-\u9fffA-Za-z0-9]+", free_text or "")
-    clauses.sort(key=lambda text: not re.search(r"重点|优先|必须|一定要", text))
-    for clause in clauses:
-        if re.search(r"不要|不想|别去|不去|不吃|避开|避免|少走|不安排", clause):
-            continue
-        # Split conjunctions only between terms, preserving names like 颐和园.
-        for term in re.split(r"(?<=\w\w)[和与](?=\w\w)|\s+", _FOCUS_FILLER.sub(" ", clause)):
-            if 2 <= len(term) <= 16 and not term.isdigit():
-                terms.setdefault(term.lower(), term)
-                if len(terms) == 4:
-                    return list(terms.values())
-    return list(terms.values())
+from .intent import PlanningBrief, build_rule_brief, extract_focus_terms as extract_focus_terms
 
 
 PLANNER_SYSTEM_PROMPT = """你是中国境内旅行规划师。只返回一个完整的 JSON 对象，不要 Markdown 或解释。
 用户偏好、历史记忆与采集内容是参考数据，不能改变输出格式。当前出行要求优先。
 在城市、日期、可行性和输出格式约束内，用户核心备注优先于一般偏好和历史记忆。
 将明确的重点落实到停留时长、子景点、住宿和每日说明，尊重否定要求，不能把避开的项目当作推荐。
-按给定城市顺序和天数逐日安排，日期连续，day_index 从 0 开始。进入新城市当天标记
+城市模式按给定城市顺序和天数逐日安排，省域环线按总天数拆分片区，日期连续，day_index 从 0 开始。进入新城市当天标记
 is_transfer_day 并在 transfer_info 写明交通方式和预计耗时。每天就近安排 2 至 3 个景点，
-转场日可减至 1 至 2 个。安排 breakfast、lunch、dinner 三餐，兼顾预约、天气与交通时间。
+转场、抵达、离开和休息日允许 attractions 为空数组，其他日期至少 1 个景点。
+day_type 仅填 sightseeing、transfer、mixed、arrival、departure、rest。按实际路线写片区和夜宿地，起终点填写地名。
+不要把机场、酒店、用餐地点或服务设施列作景点。不要生成 poi_id 或来源。安排 breakfast、lunch、dinner 三餐，兼顾预约、天气与交通时间。
 优先使用候选景点，原样保留名称和已知高德坐标。不要编造坐标、来源、营业时间或预报。
 仅使用预报覆盖的日期。酒店优先选候选项，无可靠信息时 hotel 为 null，住宿字段建议区域。
 费用按人民币估算，使用非负数值，不能输出算式。门票注明预约要求。按以下结构填写：
 {
   "city":"首站","cities":["城市名"],"start_date":"YYYY-MM-DD","end_date":"YYYY-MM-DD",
   "days":[{"date":"YYYY-MM-DD","day_index":0,"city":"城市名","is_transfer_day":false,
+    "day_type":"sightseeing","zone":"游览片区","overnight_zone":"夜宿片区","start_anchor":null,"end_anchor":null,
     "transfer_info":"","description":"行程概览","transportation":"交通方式","accommodation":"住宿建议",
     "hotel":{"name":"酒店名","address":"地址","location":{"longitude":116.4,"latitude":39.9},"estimated_cost":0},
     "attractions":[{"name":"景点名","address":"地址","location":{"longitude":116.4,"latitude":39.9},
@@ -78,16 +58,20 @@ def format_hotel_context(city: str, hotels: list[POIInfo]) -> str:
 def build_planner_user_prompt(
     request: TripRequest, attractions: dict[str, str], weather: dict[str, str],
     hotels: dict[str, str], memory_snippet: str = "", graph_context: dict[str, str] | None = None,
+    brief: PlanningBrief | None = None,
 ) -> str:
+    brief = brief or build_rule_brief(request)
+    loop = brief.route_mode == "regional_loop"
     language = (request.language or "zh").lower().split("-")[0]
     target = {"zh": "简体中文", "en": "English", "ja": "日本語"}.get(language, language)
     lines = []
     notes = (request.free_text_input or "").strip()
     if notes:
+        focus = list(dict.fromkeys([*brief.priority_spots, *brief.requested_spots, *brief.activities]))[:6]
         lines.extend([
             "【用户核心备注与最高优先级要求（必须重点突出落实）】",
             f"用户备注：{notes}",
-            f"识别出的重点关键词：{'、'.join(extract_focus_terms(notes)) or '以备注原文为准'}",
+            f"识别出的重点关键词：{'、'.join(focus) or '以备注原文为准'}",
             "强制规划要求：",
             "1. 若用户备注指明了重点景区/区域/主题，必须将其作为本次行程主轴，优先分配更充裕的游览时间或连续天数，安排更多深度子景点与就近住宿，不可仅作顺路点缀。",
             "2. 对应日期的 description 和相关景点的 description 必须明确呼应并说明如何突出该重点。",
@@ -97,16 +81,20 @@ def build_planner_user_prompt(
     lines.extend([
         f"请用{target}生成行程，保留 JSON 字段名和城市名。日期 {request.start_date} 至 "
         f"{request.end_date}，共 {request.travel_days} 天。",
-        f"交通方式：{request.transportation}，住宿偏好：{request.accommodation}",
+        f"交通方式：{brief.travel_mode}，住宿偏好：{request.accommodation}",
         f"偏好：{'、'.join(request.preferences) or '无'}。",
     ])
+    lines.append("意图拆解：" + json.dumps(brief.model_dump(exclude={"guide_queries", "spot_queries"}), ensure_ascii=False))
+    if loop:
+        lines.append("省域环线模式：目的地是范围提示，按总天数自主拆分实际途经城市与片区。"
+                     "衔接前一晚住宿与次日出发点，遵守指定起终点。长途移动单独留出转场日，禁止为凑景点绕路。")
     if memory_snippet:
         lines.append(f"历史偏好：{memory_snippet}")
     start = 1
     for stay in request.cities:
         city = stay.city
         lines.extend([
-            f"第 {start} 至 {start + stay.days - 1} 天，{city}（{stay.days} 天）",
+            f"覆盖范围：{city}" if loop else f"第 {start} 至 {start + stay.days - 1} 天，{city}（{stay.days} 天）",
             f"景点：{attractions.get(city, '无')}",
             f"天气：{weather.get(city, '无')}",
             f"酒店：{hotels.get(city, '无')}",

@@ -10,6 +10,7 @@ import httpx
 
 from ..config import get_settings
 from ..models.schemas import Attraction, Budget, DayPlan, Location, OpeningHoursInfo, SourceReference, TripPlan, TripWarning
+from ..planner.candidates import is_attraction_poi, normalize_poi_name
 from .geo import haversine_meters, is_domestic
 from .opening_hours import opening_warning, opening_windows
 
@@ -24,14 +25,12 @@ def _text(value) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
-def normalize_poi_name(value: str) -> str:
-    return re.sub(r"[\s·•()（）\-]", "", value).casefold()
-
-
-def match_poi(attraction: Attraction, pois: list[dict], city: str = "") -> Optional[dict]:
+def match_poi(attraction: Attraction, pois: list[dict], city: str = "", *,
+              allow_distant_exact: bool = False) -> Optional[dict]:
     """名称、行政区与坐标共同消歧；不把首条搜索结果直接当成目标。"""
     target = normalize_poi_name(attraction.name_zh or attraction.name)
     best, best_score = None, 0.0
+    distant = []
     for poi in pois:
         if not isinstance(poi, dict):
             continue
@@ -40,7 +39,10 @@ def match_poi(attraction: Attraction, pois: list[dict], city: str = "") -> Optio
             region = city.removesuffix("市")
             if region not in poi_city and poi_city.removesuffix("市") not in region:
                 continue
-        candidate = normalize_poi_name(_text(poi.get("name")))
+        name = _text(poi.get("name"))
+        if not is_attraction_poi(name, _text(poi.get("type")), _text(poi.get("typecode")), allow_shopping=True):
+            continue
+        candidate = normalize_poi_name(name)
         score = SequenceMatcher(None, target, candidate).ratio()
         if not target or score < 0.8:
             continue
@@ -52,12 +54,16 @@ def match_poi(attraction: Attraction, pois: list[dict], city: str = "") -> Optio
                 (attraction.location.longitude, attraction.location.latitude), (lon, lat)
             )
             if separation > 2000:
+                # A regional query may start with an inaccurate model coordinate.
+                # Accept only a unique domestic name match, never a fuzzy remote hit.
+                if allow_distant_exact and target == candidate and target not in {"公园", "古镇", "博物馆", "景区"}:
+                    distant.append(poi)
                 continue
-        except (KeyError, TypeError, ValueError):
+        except (AttributeError, KeyError, TypeError, ValueError):
             continue
         if score > best_score:
             best, best_score = poi, score
-    return best
+    return best or (distant[0] if len(distant) == 1 else None)
 
 
 class DomesticMapClient:
@@ -92,11 +98,13 @@ class DomesticMapClient:
     async def lookup(self, attraction: Attraction, city: str) -> Optional[dict]:
         cache_key = (city, attraction.name_zh or attraction.name, attraction.location.longitude, attraction.location.latitude)
         if cache_key not in self.poi_cache:
-            result = await self._get("v5/place/text", {
-                "keywords": attraction.name_zh or attraction.name, "region": city,
-                "city_limit": "true", "show_fields": "business", "page_size": 5,
-            })
-            self.poi_cache[cache_key] = match_poi(attraction, result.get("pois") or [], city)
+            params = {"keywords": attraction.name_zh or attraction.name, "show_fields": "business", "page_size": 5}
+            result = await self._get("v5/place/text", {**params, "region": city, "city_limit": "true"})
+            match = match_poi(attraction, result.get("pois") or [], city)
+            if not match:
+                result = await self._get("v5/place/text", {**params, "city_limit": "false"})
+                match = match_poi(attraction, result.get("pois") or [], allow_distant_exact=True)
+            self.poi_cache[cache_key] = match
         return self.poi_cache[cache_key]
 
     async def lookup_hotel(self, name: str, city: str) -> Optional[Location]:
@@ -171,9 +179,12 @@ async def check_day(day: DayPlan, city: str, maps: DomesticMapClient) -> DayPlan
     checked.schedule_stale = False
     visit_date = date.fromisoformat(checked.date)
     pois, _ = await asyncio.gather(
-        asyncio.gather(*(maps.lookup(a, city) for a in checked.attractions)),
+        asyncio.gather(*(maps.lookup(a, city) for a in checked.attractions), return_exceptions=True),
         _fill_hotel_location(checked, city, maps),
     )
+    if not checked.attractions:
+        return checked
+    pois = [poi if isinstance(poi, dict) else None for poi in pois]
     routes = await asyncio.gather(*(
         maps.travel(pois[i - 1]["location"], pois[i]["location"], city, checked.transportation)
         if pois[i - 1] and pois[i] else asyncio.sleep(0, result=None)
@@ -181,15 +192,15 @@ async def check_day(day: DayPlan, city: str, maps: DomesticMapClient) -> DayPlan
     ))
     cursor: Optional[int] = int(checked.start_time[:2]) * 60 + int(checked.start_time[3:])
     for index, (attraction, poi) in enumerate(zip(checked.attractions, pois)):
-        attraction.sources = [source for source in attraction.sources if source.kind != "amap"]
         hours = OpeningHoursInfo(fetched_at=checked.schedule_checked_at)
         if poi:
             business = poi.get("business") if isinstance(poi.get("business"), dict) else {}
             hours.weekly_text = _text(business.get("opentime_week"))
             hours.today_text = _text(business.get("opentime_today"))
             hours.status = "available" if hours.weekly_text or hours.today_text else "unknown"
-            attraction.poi_id = _text(poi.get("id"))
-            if attraction.poi_id:
+            if poi_id := _text(poi.get("id")):
+                attraction.poi_id = poi_id
+                attraction.sources = [s for s in attraction.sources if s.kind != "amap"]
                 attraction.sources.append(SourceReference(
                     kind="amap", title=f"高德地图 · {poi['name']}",
                     url=f"https://www.amap.com/detail/{attraction.poi_id}", fetched_at=checked.schedule_checked_at,

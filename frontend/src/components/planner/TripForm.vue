@@ -8,6 +8,7 @@ import {
 import type { CityStay, TripFormData } from '@/types'
 
 const emit = defineEmits<{ generate: [payload: TripFormData] }>()
+const regions = ['新疆', '云南', '川西', '青海', '西藏', '海南', '甘肃', '广西', '黑龙江', '贵州', '内蒙古', '福建']
 const popular = ['北京', '西安', '成都', '杭州', '上海', '南京', '重庆', '苏州', '厦门', '长沙']
 const transport = ['公共交通', '自驾', '步行优先', '打车/网约车']
 const hotels = ['舒适型酒店', '经济型酒店', '高端酒店', '特色民宿']
@@ -16,9 +17,14 @@ const interests = [
   ['亲子休闲', UsersRound], ['城市漫步', Footprints], ['夜景打卡', MoonStar], ['小众避坑', Compass],
 ] as const
 const stays = ref<CityStay[]>([{ city: '', days: 3 }])
-const multi = ref(false)
+const modes = ['单城市', '多城市', '省域环线'] as const
+type Mode = typeof modes[number]
+const mode = ref<Mode>('单城市')
+const multi = computed(() => mode.value === '多城市')
+const regional = computed(() => mode.value === '省域环线')
+const region = ref<CityStay>({ city: '', days: 3 })
 const activeIndex = ref(0)
-const destinations = computed(() => multi.value ? stays.value : stays.value.slice(0, 1))
+const destinations = computed(() => regional.value ? [region.value] : multi.value ? stays.value : stays.value.slice(0, 1))
 const total = computed(() => destinations.value.reduce((sum, stay) => sum + stay.days, 0))
 const today = dayjs().format('YYYY-MM-DD')
 const start = ref(today)
@@ -29,20 +35,21 @@ const preferences = ref<string[]>([])
 const extra = ref('')
 
 function addCity() {
+  if (total.value >= 30) return
   stays.value.push({ city: '', days: Math.min(2, 30 - total.value) })
   activeIndex.value = stays.value.length - 1
 }
 
-function switchMode(enabled: boolean) {
-  multi.value = enabled
+function switchMode(next: Mode) {
+  mode.value = next
   activeIndex.value = 0
-  if (enabled && stays.value.length === 1) addCity()
+  if (multi.value && stays.value.length === 1) addCity()
 }
 
 function removeCity(index: number) {
   stays.value.splice(index, 1)
   activeIndex.value = 0
-  if (stays.value.length === 1) multi.value = false
+  if (stays.value.length === 1) mode.value = '单城市'
 }
 
 function pick(city: string) {
@@ -53,7 +60,7 @@ function pick(city: string) {
     addCity()
   }
   const index = blank < 0 ? activeIndex.value : blank
-  stays.value[index].city = city
+  destinations.value[index].city = city
 }
 
 function togglePreference(item: string) {
@@ -64,6 +71,8 @@ function togglePreference(item: string) {
 
 function submit() {
   emit('generate', {
+    scope: regional.value ? 'province' : 'auto',
+    route_mode: regional.value ? 'regional_loop' : multi.value ? 'strict_stays' : 'auto',
     city: destinations.value[0].city,
     cities: destinations.value.map(({ city, days }) => ({ city, days })),
     start_date: start.value, end_date: end.value, travel_days: total.value,
@@ -75,17 +84,17 @@ function submit() {
 
 <template>
   <form class="panel space-y-5" @submit.prevent="submit">
-    <div class="flex items-center justify-between">
+    <div class="flex flex-wrap items-center justify-between gap-2">
       <h2 class="heading"><SlidersHorizontal />行程设置</h2>
       <div class="flex rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
-        <button v-for="(mode, i) in ['单城市', '多城市']" :key="mode" type="button" :aria-pressed="multi === !!i"
+        <button v-for="option in modes" :key="option" type="button" :aria-pressed="mode === option"
           class="rounded-md px-3 py-1 text-[13px] font-medium muted aria-pressed:bg-(--surface) aria-pressed:text-(--accent) aria-pressed:shadow-sm"
-          @click="switchMode(!!i)">{{ mode }}</button>
+          @click="switchMode(option)">{{ option }}</button>
       </div>
     </div>
     <div>
       <div class="label flex items-center justify-between">
-        <label for="city-0">目的地与停留天数</label>
+        <label for="city-0">{{ regional ? '省份或片区与总天数' : '目的地与停留天数' }}</label>
         <button v-if="multi" class="accent flex items-center gap-1 text-xs" :disabled="total >= 30" type="button" @click="addCity">
           <Plus :size="15" />添加城市
         </button>
@@ -94,21 +103,22 @@ function submit() {
         <div class="relative min-w-0 flex-1">
           <MapPin class="accent absolute top-3 left-3" :size="17" />
           <input :id="'city-' + i" v-model.trim="stay.city" required pattern=".*\S.*" class="field pl-10"
-            :aria-label="'目的地 ' + (i+1)" placeholder="输入国内城市，如西安" @focus="activeIndex = i" />
+            :aria-label="'目的地 ' + (i+1)" :placeholder="regional ? '输入国内省份或片区，如新疆、云南、川西' : '输入国内城市，如西安'" @focus="activeIndex = i" />
         </div>
         <div class="flex h-10 items-center rounded-lg border">
           <button type="button" class="icon-btn" :disabled="stay.days <= 1" :aria-label="'减少第' + (i+1) + '站天数'" @click="stay.days--"><Minus :size="16" /></button>
           <span class="w-11 text-center font-medium tabular-nums">{{ stay.days }} 天</span>
-          <button type="button" class="icon-btn" :disabled="stay.days >= 15 || total >= 30" :aria-label="'增加第' + (i+1) + '站天数'" @click="stay.days++"><Plus :size="16" /></button>
+          <button type="button" class="icon-btn" :disabled="(!regional && stay.days >= 15) || total >= 30" :aria-label="'增加第' + (i+1) + '站天数'" @click="stay.days++"><Plus :size="16" /></button>
         </div>
         <button v-if="multi" type="button" class="icon-btn w-6" :aria-label="'移除第' + (i+1) + '站'" @click="removeCity(i)"><X :size="16" /></button>
       </div>
       <div class="mt-3 flex flex-wrap items-center gap-1.5">
         <span class="muted mr-1 text-xs">热门</span>
-        <button v-for="city in popular" :key="city" type="button" :aria-pressed="destinations.some(stay => stay.city === city)"
+        <button v-for="city in (regional ? regions : popular)" :key="city" type="button" :aria-pressed="destinations.some(stay => stay.city === city)"
           class="chip rounded-full border-transparent bg-slate-100 px-2.5 py-1 text-xs dark:bg-slate-800" @click="pick(city)">{{ city }}</button>
       </div>
       <p v-if="total > 30" role="alert" class="danger mt-2 text-xs">行程超过 30 天，请减少停留天数。</p>
+      <p v-else-if="regional" class="muted mt-2 text-xs leading-5">省域模式只需填总天数，在下方备注写出想去的景点、起终点和玩法，寻迹将结合攻略自动拆解环线</p>
       <p v-else-if="multi" class="muted mt-2 text-xs">按列表顺序游览，每站最多 15 天，全程最多 30 天。</p>
     </div>
     <div class="grid grid-cols-2 items-end gap-3 sm:gap-5">

@@ -4,6 +4,7 @@ import math
 import re
 from dataclasses import dataclass, field
 
+from ..planner.candidates import is_attraction_poi
 from ..services.geo import is_domestic
 from ..storage.knowledge_repository import KnowledgeRepository
 from .city_graph import CityKnowledgeGraph, ROUTE_RELATIONS, edge_label
@@ -98,7 +99,7 @@ def _prompt(context: GraphRAGContext) -> str:
 def retrieve_city_subgraph(
     city: str, *, preferences: list[str] | None = None, weather_forecasts: list | None = None,
     free_text: str = "", repository: KnowledgeRepository | None = None,
-    top_k_pois: int = 12, top_k_pairs: int = 8,
+    allow_shopping: bool = False, top_k_pois: int = 12, top_k_pairs: int = 8,
 ) -> GraphRAGContext:
     graph = CityKnowledgeGraph(city, repository)
     context = GraphRAGContext(city=graph.city, stats=graph.stats())
@@ -111,7 +112,8 @@ def retrieve_city_subgraph(
     prefs = {p.strip().casefold() for p in preferences or [] if p.strip()}
     query = free_text.strip().casefold()
     scores = {key: _score(poi, graph.route_degree(key), prefs, query, adverse)
-              for key, poi in graph.pois.items()}
+              for key, poi in graph.pois.items()
+              if is_attraction_poi(poi["name"], poi["category"], allow_shopping=allow_shopping)}
     ranked = sorted(scores, key=lambda key: (-scores[key], key))
     selected = _expand(graph, ranked, top_k_pois)
     for key in selected:

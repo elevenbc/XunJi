@@ -141,6 +141,33 @@ function mockRoutes() {
 }
 
 describe('trip workbench', () => {
+  it('keeps regional endpoints and saves an empty transfer day', async () => {
+    const response = fixture()
+    const plan = response.data!
+    plan.route_mode = 'regional_loop'
+    plan.scope = 'province'
+    plan.days[0].hotel = hotel('出发酒店', 115)
+    Object.assign(plan.days[1], { day_type: 'transfer', zone: '博州', overnight_zone: '博乐',
+      end_anchor: '博乐车站', transfer_info: '跨区自驾' })
+    const save = vi.spyOn(api, 'saveTripPlan').mockImplementation(async (_, data) => ({ ...response, data, revision: 4 }))
+    const { trip, root } = await setup(true, '', response)
+    trip.selectAttraction(1, 0)
+    editDay(trip, { type: 'delete', index: 0 })
+    await nextTick()
+    expect(trip.selectedAttractionKey).toBeNull()
+    expect(root.content).toContain('转场日')
+    expect(root.content).toContain('0 个景点')
+    expect(root.content).toContain('出发酒店')
+    expect(root.content).toContain('博乐车站')
+    expect(resolveDayEndpoints(plan, 1).endAnchor).toMatchObject({ label: '博乐车站', position: null })
+    expect(root.content).toContain('夜宿 博乐')
+    expect(root.content).not.toContain('单日 AI 重规划')
+    await trip.saveDraft()
+    expect(save.mock.calls[0][1].days[1]).toMatchObject({ attractions: [], day_type: 'transfer', zone: '博州' })
+    expect(trip.draftPlan?.route_mode).toBe('regional_loop')
+    expect(trip.revision).toBe(4)
+  })
+
   it('exports dates, stops, timing, reservations, warnings, stay, meals and budget', () => {
     const text = formatTripAsMarkdown(fixture().data!)
     for (const value of ['北京 → 西安', '2026-06-01', '2026-06-02', '故宫', '西安城墙', '09:00 - 10:30',

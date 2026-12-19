@@ -1,3 +1,4 @@
+import { allowsEmptyDay } from '@/utils/tripDetails'
 import { clonePlan, useTripStore } from '@/stores/trip'
 import type { DayPlan, KnowledgeGraphData, TripPlan } from '@/types'
 
@@ -95,9 +96,9 @@ export function editDay(trip: ReturnType<typeof useTripStore>, edit: DayEdit) {
         selected = edit.to
         break
       case 'delete':
-        if (list.length <= 1) return
+        if (list.length <= 1 && !allowsEmptyDay(day)) return
         list.splice(edit.index, 1)
-        selected = Math.min(edit.index, list.length - 1)
+        selected = list.length ? Math.min(edit.index, list.length - 1) : null
         break
       case 'price':
         if (!Number.isFinite(edit.value) || edit.value < 0) return

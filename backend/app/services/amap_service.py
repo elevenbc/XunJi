@@ -58,6 +58,25 @@ def _rows(data: dict, key: str) -> list[dict]:
     return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
 
 
+def parse_place_pois(data: dict) -> list[POIInfo]:
+    """Both v3 and v5 place/text return POIs, but only v5 nests business fields."""
+    result = []
+    for poi in _rows(data, "pois"):
+        location = _location(poi.get("location"))
+        if not location or not poi.get("name"):
+            continue
+        business = poi.get("business")
+        tel = poi.get("tel") or (business.get("tel") if isinstance(business, dict) else None)
+        result.append(POIInfo(
+            id=str(poi.get("id") or ""), name=str(poi["name"]), location=location,
+            type=str(poi.get("type") or ""), address=str(poi.get("address") or ""),
+            tel=tel if isinstance(tel, str) else None,
+            **{key: str(poi[key]) if isinstance(poi.get(key), (str, int)) else None
+               for key in ("adcode", "typecode", "cityname", "adname", "pname")},
+        ))
+    return result
+
+
 class AmapService:
     def __init__(self, api_key: str | None = None):
         self.api_key = (get_settings().vite_amap_web_key if api_key is None else api_key).strip()
@@ -86,19 +105,7 @@ class AmapService:
             "v5/place/text", keywords=keywords, region=_city(city),
             city_limit=str(citylimit).lower(), page_size=min(limit, 25), show_fields="business",
         )
-        result = []
-        for poi in _rows(data, "pois"):
-            location = _location(poi.get("location"))
-            if not location or not poi.get("name"):
-                continue
-            business = poi.get("business")
-            tel = poi.get("tel") or (business.get("tel") if isinstance(business, dict) else None)
-            result.append(POIInfo(
-                id=str(poi.get("id") or ""), name=str(poi["name"]), location=location,
-                type=str(poi.get("type") or ""), address=str(poi.get("address") or ""),
-                tel=tel if isinstance(tel, str) else None,
-            ))
-        return result[:limit]
+        return parse_place_pois(data)[:limit]
 
     async def aget_weather(self, city: str) -> list[WeatherInfo]:
         city = _city(city)
@@ -132,14 +139,23 @@ class AmapService:
         self, origin_address: str, destination_address: str, origin_city: str | None = None,
         destination_city: str | None = None, route_type: str = "walking",
     ) -> dict[str, Any]:
-        modes = {"walking": "步行", "driving": "驾车", "transit": "公交"}
-        if route_type not in modes:
+        if route_type not in ("walking", "driving", "transit"):
             return {}
         origin, destination = await asyncio.gather(
             self.ageocode(origin_address, origin_city), self.ageocode(destination_address, destination_city)
         )
         if not origin or not destination:
             return {}
+        return await self._route(origin, destination, route_type, origin_city, destination_city)
+
+    async def aget_route_leg(self, origin: Location, destination: Location, mode: str = "driving") -> dict | None:
+        """Coordinate-only route. Distance is in meters and duration in seconds."""
+        if mode not in ("driving", "walking"):
+            return None
+        return await self._route(origin, destination, mode) or None
+
+    async def _route(self, origin, destination, route_type, origin_city=None, destination_city=None):
+        modes = {"walking": "步行", "driving": "驾车", "transit": "公交"}
         params = {
             "origin": f"{origin.longitude},{origin.latitude}",
             "destination": f"{destination.longitude},{destination.latitude}",

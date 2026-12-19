@@ -3,7 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { ArrowDown, BedDouble, CalendarDays, CloudSun, ListChecks, Sparkles, TrainFront, Utensils } from 'lucide-vue-next'
 import { useTripStore } from '@/stores/trip'
 import { errorMessage } from '@/services/errors'
-import { extractFocusTerms, matchesFocusTerms, mealNames, resolveDayEndpoints, sourceLink } from '@/utils/tripDetails'
+import { allowsEmptyDay, extractFocusTerms, matchesFocusTerms, mealNames, resolveDayEndpoints, sourceLink } from '@/utils/tripDetails'
 import type { Attraction } from '@/types'
 import AttractionCard from './AttractionCard.vue'
 import SourceList from './SourceList.vue'
@@ -13,7 +13,13 @@ const props = defineProps<{ visible: boolean }>()
 defineEmits<{ 'open-settings': [] }>()
 const trip = useTripStore()
 const notes = computed(() => trip.draftPlan?.focus_notes?.trim())
-const terms = computed(() => extractFocusTerms(notes.value))
+const terms = computed(() => {
+  const brief = trip.draftPlan?.planning_brief
+  const terms = [brief?.priority_spots, brief?.requested_spots, brief?.activities]
+    .flatMap(items => Array.isArray(items) ? items.filter(item => typeof item === 'string') : [])
+  return terms.length ? terms : extractFocusTerms(notes.value)
+})
+const dayLabels = { sightseeing: '观光日', mixed: '转场与游览', transfer: '转场日', arrival: '抵达日', departure: '返程日', rest: '休息日' }
 function isFocus(stop: Attraction) {
   return matchesFocusTerms([stop.name, stop.name_zh, stop.category, stop.address, stop.description].join(' '), terms.value)
 }
@@ -25,7 +31,9 @@ const endpoints = computed(() => trip.draftPlan && resolveDayEndpoints(trip.draf
 const start = computed(() => endpoints.value?.startAnchor)
 const stay = computed(() => day.value?.hotel?.name || day.value?.accommodation)
 const daySources = computed(() => {
-  const sources = day.value?.attractions.flatMap(stop => stop.sources ?? []) ?? []
+  const sources = day.value
+    ? [...day.value.attractions, ...day.value.meals, day.value.hotel].flatMap(stop => stop?.sources ?? [])
+    : []
   return Array.from(new Map(sources.map(source => {
     const href = sourceLink(source.url, source.kind)
     return [source.kind + ':' + (href || source.title.trim()), source]
@@ -100,7 +108,7 @@ async function run(replan: boolean) {
         :aria-pressed="i === index" @click="trip.selectAttraction(i, null)">
         <strong>Day {{ i + 1 }}</strong>
         <span v-if="d.city" class="text-xs">{{ d.city }}</span>
-        <TrainFront v-if="d.is_transfer_day" :size="15" aria-label="转场日" />
+        <TrainFront v-if="d.is_transfer_day || d.day_type === 'transfer'" :size="15" aria-label="转场日" />
         <span v-if="d.warnings?.length" class="rounded-full px-1.5 text-xs text-white"
           :class="d.warnings.some(w => w.severity === 'warning') ? 'bg-rose-600' : 'bg-amber-600'">{{ d.warnings.length }}</span>
       </button>
@@ -122,8 +130,11 @@ async function run(replan: boolean) {
         <div class="flex flex-wrap items-center gap-2">
           <h2 class="heading"><CalendarDays />{{ day.date }}</h2>
           <span v-if="forecast" class="badge"><CloudSun :size="16" />{{ forecast.day_weather }} {{ forecast.night_temp }}–{{ forecast.day_temp }}°C</span>
-          <span class="muted ml-auto text-xs">{{ day.attractions.length }} 个景点</span>
+          <span class="muted ml-auto text-xs">{{ day.is_transfer_day && (!day.day_type || day.day_type === 'sightseeing') ? '转场日' : dayLabels[day.day_type || 'sightseeing'] }} · {{ day.attractions.length }} 个景点</span>
         </div>
+        <p v-if="day.zone || day.overnight_zone" class="text-[13px]">
+          {{ day.zone }}<span v-if="day.overnight_zone" class="ml-2">夜宿 {{ day.overnight_zone }}</span>
+        </p>
         <p v-if="day.transfer_info" class="accent">{{ day.transfer_info }}</p>
         <p v-if="day.description" class="muted text-[13px]">{{ day.description }}</p>
         <details v-if="daySources.length" :key="index" class="rounded-xl bg-(--canvas) px-3 py-2 text-xs">
@@ -140,11 +151,11 @@ async function run(replan: boolean) {
           <button class="secondary text-[13px]" :disabled="!canCheck" @click="run(false)">
             <ListChecks :size="16" />{{ checking ? '检查中…' : '检查当天安排' }}
           </button>
-          <button class="chip min-h-10" :aria-pressed="expanded" @click="expanded = !expanded">
+          <button v-if="day.attractions.length" class="chip min-h-10" :aria-pressed="expanded" @click="expanded = !expanded">
             <Sparkles :size="15" />单日 AI 重规划
           </button>
         </div>
-        <form v-if="expanded" class="space-y-2 rounded-xl bg-(--canvas) p-3" @submit.prevent="run(true)">
+        <form v-if="expanded && day.attractions.length" class="space-y-2 rounded-xl bg-(--canvas) p-3" @submit.prevent="run(true)">
           <p class="muted text-xs">{{ allLocked ? '请先解锁至少一个景点。' : '保留已锁定景点的位置、酒店和餐饮。' }}</p>
           <input v-model.trim="instruction" class="field" maxlength="2000" aria-label="重规划要求" placeholder="例如，减少步行，增加博物馆" />
           <button class="primary" :disabled="!canCheck || allLocked || !instruction">开始重规划</button>
@@ -182,20 +193,20 @@ async function run(replan: boolean) {
           <div v-if="i" class="ml-8 flex items-center gap-2 border-l border-dashed border-teal-500/60 py-3 pl-4 text-xs muted">
             <ArrowDown :size="14" />{{ stop.travel_minutes != null ? '路程 ' + stop.travel_minutes + ' 分钟' : '路程待核实' }}
           </div>
-          <AttractionCard :stop="stop" :city="day.city || trip.draftPlan?.city" :index="i" :day-index="index" :count="day.attractions.length" :busy="trip.busy"
+          <AttractionCard :stop="stop" :city="day.city || trip.draftPlan?.city" :index="i" :day-index="index" :count="day.attractions.length" :allow-empty="allowsEmptyDay(day)" :busy="trip.busy"
             :active="trip.selectedAttractionKey === index + ':' + i" :warnings="day.warnings" :is-focus="isFocus(stop)"
             @select="trip.selectAttraction(index, i)" @edit="editDay(trip, $event)" />
         </li>
         <li aria-label="当日终点">
           <div class="muted ml-8 flex items-center gap-2 border-l border-dashed border-indigo-400 py-3 pl-4 text-xs">
-            <ArrowDown :size="14" />结束当日游览
+            <ArrowDown :size="14" />{{ day.attractions.length ? '结束当日游览' : day.transportation }}
           </div>
           <div class="flex items-center gap-3 rounded-xl border bg-(--surface) px-4 py-3">
             <span class="grid size-8 shrink-0 place-items-center rounded-full bg-[#4f46e5] font-bold text-white">终</span>
             <div>
-              <strong class="mr-2 text-indigo-700 dark:text-indigo-300">{{ stay ? '返程入住' : '当日结束点' }}</strong>
-              {{ stay || endpoints?.endAnchor?.label }}
-              <p v-if="day.hotel?.address" class="muted mt-1 text-xs">{{ day.hotel.address }}</p>
+              <strong class="mr-2 text-indigo-700 dark:text-indigo-300">{{ stay && !day.end_anchor ? '返程入住' : '当日结束点' }}</strong>
+              {{ day.end_anchor || stay || day.overnight_zone || endpoints?.endAnchor?.label }}
+              <p v-if="!day.end_anchor && day.hotel?.address" class="muted mt-1 text-xs">{{ day.hotel.address }}</p>
             </div>
           </div>
         </li>

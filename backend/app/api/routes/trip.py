@@ -177,8 +177,9 @@ def _validate_draft(plan: TripPlan, saved: TripPlan) -> None:
     for day, previous in zip(plan.days, saved.days):
         if (day.date, day.day_index, day.city) != (previous.date, previous.day_index, previous.city):
             raise HTTPException(status_code=422, detail="编辑时不能更改每日日期、城市和编号。")
-        if not 1 <= len(day.attractions) <= 20:
-            raise HTTPException(status_code=422, detail="每天请保留 1 至 20 个景点。")
+        minimum = 0 if day.is_transfer_day or day.day_type in ("transfer", "arrival", "departure", "rest") else 1
+        if not minimum <= len(day.attractions) <= 20:
+            raise HTTPException(status_code=422, detail=f"当天请保留 {minimum} 至 20 个景点。")
         if any(not 1 <= a.visit_duration <= 1440 for a in day.attractions):
             raise HTTPException(status_code=422, detail="景点游览时长需要在 1 至 1440 分钟内。")
         try:

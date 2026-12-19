@@ -10,11 +10,13 @@ from datetime import date
 class CityStay(BaseModel):
     """单城市停留配置"""
     city: str = Field(..., description="城市名称")
-    days: int = Field(..., description="在该城市停留天数", ge=1, le=15)
+    days: int = Field(..., description="在该城市停留天数", ge=1, le=30)
 
 
 class TripRequest(BaseModel):
     """旅行规划请求"""
+    scope: Literal["auto", "city", "province", "region"] = "auto"
+    route_mode: Literal["auto", "strict_stays", "regional_loop"] = "auto"
     city: str = Field(default="", description="目的地城市(单城市兼容)", example="北京")
     cities: List[CityStay] = Field(default=[], description="多城市行程配置")
     start_date: str = Field(..., description="开始日期 YYYY-MM-DD", example="2025-06-01")
@@ -132,6 +134,8 @@ class Meal(BaseModel):
     address: Optional[str] = Field(default=None, description="地址")
     location: Optional[Location] = Field(default=None, description="经纬度坐标")
     description: Optional[str] = Field(default=None, description="描述")
+    poi_id: Optional[str] = ""
+    sources: List[SourceReference] = Field(default_factory=list)
     estimated_cost: float = Field(default=0, ge=0, description="预估费用(元)")
 
 
@@ -144,6 +148,8 @@ class Hotel(BaseModel):
     rating: str = Field(default="", description="评分")
     distance: str = Field(default="", description="距离景点距离")
     type: str = Field(default="", description="酒店类型")
+    poi_id: Optional[str] = ""
+    sources: List[SourceReference] = Field(default_factory=list)
     estimated_cost: float = Field(default=0, ge=0, description="预估费用(元/晚)")
 
 
@@ -152,6 +158,11 @@ class DayPlan(BaseModel):
     date: str = Field(..., description="日期 YYYY-MM-DD")
     day_index: int = Field(..., description="第几天(从0开始)")
     city: str = Field(default="", description="当日所在城市")
+    day_type: Literal["sightseeing", "transfer", "mixed", "arrival", "departure", "rest"] = "sightseeing"
+    zone: str = ""
+    overnight_zone: str = ""
+    start_anchor: Optional[str] = None
+    end_anchor: Optional[str] = None
     is_transfer_day: bool = Field(default=False, description="是否为城际移动日")
     transfer_info: Optional[str] = Field(default="", description="城际交通信息")
     description: str = Field(..., description="当日行程描述")
@@ -211,6 +222,9 @@ class Budget(BaseModel):
 
 class TripPlan(BaseModel):
     """旅行计划"""
+    scope: str = "city"
+    route_mode: str = "urban"
+    planning_brief: Optional[dict] = None
     focus_notes: str = Field(default="", description="用户核心备注原文")
     collection_notices: List[str] = Field(default_factory=list, description="采集降级提示")
     city: str = Field(..., description="主城市(兼容)/首个城市")
@@ -281,6 +295,11 @@ class POIInfo(BaseModel):
     type: str = Field(..., description="类型")
     address: str = Field(..., description="地址")
     location: Location = Field(..., description="经纬度坐标")
+    adcode: Optional[str] = None
+    typecode: Optional[str] = None
+    cityname: Optional[str] = None
+    adname: Optional[str] = None
+    pname: Optional[str] = None
     tel: Optional[str] = Field(default=None, description="电话")
 
 
