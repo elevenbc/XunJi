@@ -93,7 +93,8 @@ class AmapService:
                 data = response.json()
             if isinstance(data, dict) and str(data.get("status")) == "1":
                 return data
-            logger.warning("AMap returned an error for {}", path)
+            code = data.get("infocode") if isinstance(data, dict) else ""
+            logger.warning("AMap returned an error for {} infocode={}", path, code if str(code).isdigit() else "")
         except (httpx.HTTPError, ValueError, OSError) as exc:
             logger.warning("AMap request failed endpoint={} error={}", path, type(exc).__name__)
         return {}

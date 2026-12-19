@@ -144,6 +144,16 @@ def _validate(data, request: TripRequest) -> TripPlan:
         data.setdefault("city", request.city)
         data.setdefault("start_date", request.start_date)
         data.setdefault("end_date", request.end_date)
+        if isinstance(data.get("cities"), list):
+            normalized = []
+            for item in data["cities"]:
+                if isinstance(item, str) and item.strip():
+                    normalized.append(item.strip())
+                elif isinstance(item, dict):
+                    name = item.get("city") or item.get("name")
+                    if isinstance(name, str) and name.strip():
+                        normalized.append(name.strip())
+            data["cities"] = normalized
         # 即使模型给出格式错误的来源，也不应阻止验证真实行程字段。
         days = data.get("days")
         for day in days if isinstance(days, list) else []:

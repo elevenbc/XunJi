@@ -291,3 +291,31 @@ class BenchmarkTests(unittest.TestCase):
         for key in ("endpoint_satisfaction_rate", "focus_coverage_rate", "critic_success_rate"):
             self.assertEqual(summary[key], 1)
         self.assertEqual(summary["junk_poi_rate"] + summary["duplicate_stop_rate"], 0)
+
+    def test_skeleton_and_intent_handle_dict_cities_and_natural_chinese_prefixes(self):
+        from app.models.schemas import TripRequest
+        req = TripRequest(
+            scope="province", route_mode="regional_loop", city="新疆",
+            cities=[{"city": "新疆", "days": 2}], start_date="2026-12-20", end_date="2026-12-21",
+            travel_days=2, transportation="自驾", accommodation="舒适型酒店",
+            free_text_input="将在乌鲁木齐天山机场为起终点，要玩禾木、喀纳斯，也想体验一下滑雪",
+        )
+        brief = build_rule_brief(req)
+        self.assertEqual(brief.origin_hub, "乌鲁木齐天山机场")
+        self.assertEqual(brief.destination_hub, "乌鲁木齐天山机场")
+        self.assertNotIn("一下滑雪", brief.requested_spots)
+        self.assertIn("滑雪", brief.activities)
+
+        raw = json.dumps({
+            "cities": [{"city": "乌鲁木齐", "days": 1}, {"city": "阿勒泰地区", "days": 1}],
+            "days": [
+                {"day_index": 0, "date": "2026-12-20", "city": "乌鲁木齐", "zone": "乌鲁木齐",
+                 "overnight_zone": "布尔津", "day_type": "arrival"},
+                {"day_index": 1, "date": "2026-12-21", "city": "阿勒泰地区", "zone": "喀纳斯",
+                 "overnight_zone": "", "day_type": "departure"},
+            ],
+        }, ensure_ascii=False)
+        parsed = parse_skeleton(raw, req, brief)
+        self.assertEqual(parsed.cities, ["乌鲁木齐", "阿勒泰地区"])
+        self.assertEqual(parsed.days[0].start_anchor, "乌鲁木齐天山机场")
+        self.assertEqual(parsed.days[-1].end_anchor, "乌鲁木齐天山机场")

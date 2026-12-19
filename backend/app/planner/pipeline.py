@@ -328,6 +328,11 @@ class DomesticTripPlanner:
                 return await asyncio.to_thread(self.llm.invoke, messages, **options)
             response = await self.llm.ainvoke(messages, **options)
             metrics.record(response)
+            if not (response.content or "").strip():
+                logger.warning(
+                    "Planner LLM returned empty content finish_reason={} completion_tokens={} reasoning_tokens={}",
+                    response.finish_reason, response.completion_tokens, response.reasoning_tokens,
+                )
             return response.content
 
         for attempt in range(2):
@@ -412,7 +417,7 @@ class DomesticTripPlanner:
 
         async def generate(messages):
             with metrics.stage("llm"):
-                return await self._generate(messages, deadline, metrics, max_tokens=max(2048, request.travel_days * 220))
+                return await self._generate(messages, deadline, metrics)
 
         async def repair(raw):
             if not hasattr(self.llm, "ainvoke"):
@@ -484,7 +489,7 @@ class DomesticTripPlanner:
             metrics.critic_triggered = True
             try:
                 raw = await self._generate(critic_messages(plan, issues, registry),
-                                           min(deadline-1, perf_counter()+15), metrics, max_tokens=768, retry=False)
+                                           min(deadline-1, perf_counter()+25), metrics, retry=False)
                 plan = apply_patches(plan, json.loads(raw), request, brief, route, registry)
                 metrics.critic_fixes = len(issues) - len(check())
             except Exception as exc:
