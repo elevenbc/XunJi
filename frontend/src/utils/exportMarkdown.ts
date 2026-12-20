@@ -14,7 +14,13 @@ export function formatTripAsMarkdown(plan: TripPlan): string {
   ]
   plan.days.forEach((day, d) => {
     lines.push('## Day ' + (d + 1) + ' · ' + day.date + ' · ' + plain(day.city || plan.city), '',
-      '**出发时间** ' + (day.start_time || '09:00') + ' · ' + plain(day.transportation), '')
+      '**出发时间** ' + (day.timeline ? plain(day.timeline.suggested_departure || '待定') : day.start_time || '09:00') +
+      ' · ' + plain(day.transportation), '')
+    if (day.timeline && !day.schedule_stale) {
+      const info = day.timeline
+      lines.push('预计结束 ' + plain(info.estimated_finish || '待定') + ' · 交通 ' +
+        (info.travel_minutes == null ? '待核实' : info.travel_minutes + ' 分钟') + ' · 预留 ' + info.break_minutes + ' 分钟', '')
+    }
     if (day.transfer_info) lines.push('转场 · ' + plain(day.transfer_info), '')
     if (day.description) lines.push(plain(day.description), '')
     if (day.schedule_stale) lines.push('> 安排已变更，时间和路程待核实。', '')

@@ -1,6 +1,7 @@
 """Request-scoped AMap access and bounded, deduplicated searches after routing."""
 
 import asyncio
+from copy import deepcopy
 from datetime import datetime, timezone
 from time import perf_counter
 
@@ -12,7 +13,8 @@ from .candidates import amap_evidence, classify_poi_role
 
 
 class MapQueries:
-    def __init__(self, service, deadline):
+    def __init__(self, service, deadline, *, reuse=False):
+        self.cache = {} if reuse else None
         self.service = service
         self.deadline = deadline
         self.limit = asyncio.Semaphore(6)
@@ -24,10 +26,16 @@ class MapQueries:
         if not callable(query):
             return None
         async with self.limit:
+            key = (method, repr(args), repr(sorted(kwargs.items()))) if self.cache is not None else None
+            if self.cache is not None and key in self.cache:
+                return deepcopy(self.cache[key])
             if perf_counter() >= self.deadline:
                 return None
             try:
-                return await query(*args, **kwargs)
+                result = await query(*args, **kwargs)
+                if self.cache is not None and result is not None:
+                    self.cache[key] = deepcopy(result)
+                return result
             except Exception as exc:
                 logger.warning("Map query failed method={} error={}", method, type(exc).__name__)
                 return None

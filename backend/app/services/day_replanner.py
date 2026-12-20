@@ -21,6 +21,7 @@ def merge_replanned_day(original: DayPlan, generated: DayPlan, evidence: dict) -
         }})
         previous = next((a for a in original.attractions if a.name == clean.name and a.location == clean.location), None)
         if previous:
+            clean.visit_id = previous.visit_id
             clean.sources = [s.model_copy() for s in previous.sources if s.kind in {"xhs", "note"}]
             clean.ticket_price_source = previous.ticket_price_source if clean.ticket_price == previous.ticket_price else "estimated"
         found = evidence.get(clean.name, {})
@@ -44,6 +45,8 @@ def merge_replanned_day(original: DayPlan, generated: DayPlan, evidence: dict) -
     result.description = generated.description
     # 酒店、餐饮、交通偏好与城际信息保持原样，单日重规划专注景点。
     result.schedule_stale = True
+    result.timeline = None
+    result.wait_before.clear()
     result.warnings = []
     return result
 

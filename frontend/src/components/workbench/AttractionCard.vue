@@ -4,7 +4,8 @@ import { ArrowUp, ArrowDown, Clock3, GripVertical, Lock, LockOpen, Trash2 } from
 import type { Attraction, TripWarning } from '@/types'
 import { fetchAttractionPhoto, RUNTIME_SETTINGS_UPDATED_EVENT } from '@/services/api'
 import { visitTime } from '@/utils/tripDetails'
-import SourceList from './SourceList.vue'
+import VisitEvidence from './VisitEvidence.vue'
+import { warningKind, warningLabels } from '@/utils/tripWarnings'
 import type { DayEdit } from './dayEdits'
 
 const props = defineProps<{
@@ -19,7 +20,7 @@ const props = defineProps<{
   busy: boolean
   warnings?: TripWarning[]
 }>()
-const emit = defineEmits<{ select: []; edit: [edit: DayEdit]; 'edit-stop': [] }>()
+const emit = defineEmits<{ select: []; edit: [edit: DayEdit]; 'edit-stop': []; locate: []; check: []; relations: [] }>()
 const alerts = computed(() => props.warnings?.filter(w => w.attraction_index === props.index))
 const over = ref(false)
 const card = ref<HTMLElement>()
@@ -87,7 +88,7 @@ function drop(event: DragEvent) {
 </script>
 
 <template>
-  <article ref="card" :data-stop="index" :aria-current="active ? 'step' : undefined"
+  <article ref="card" :data-stop="index" :aria-current="active ? 'step' : undefined" tabindex="-1"
     class="relative cursor-pointer scroll-mt-20 rounded-2xl border bg-(--surface) p-4 shadow-xs sm:p-5"
     :class="[active || over ? 'border-teal-600 ring-2 ring-teal-500/20' : 'hover:border-teal-500/60',
       { 'border-l-4 border-l-amber-500': isFocus }]"
@@ -117,18 +118,14 @@ function drop(event: DragEvent) {
     </div>
     <p class="muted mt-2 text-xs leading-5">高德 · {{ stop.opening_hours?.weekly_text || '开放时间待核实' }}</p>
     <p v-if="stop.reservation_tips" class="mt-1 text-[13px] accent">预约提示 · {{ stop.reservation_tips }}</p>
-    <div v-for="(w, n) in alerts" :key="n" class="warning mt-2 flex flex-wrap items-center justify-between gap-2">
-      <span>{{ w.message }}</span>
+    <div v-for="(w, n) in alerts" :key="n" class="mt-2 flex flex-wrap items-center justify-between gap-2 text-[13px]"
+      :class="warningKind(w.code) === 'notice' ? 'muted' : warningKind(w.code) === 'unknown' ? 'warning' : 'danger'">
+      <span>{{ warningLabels[warningKind(w.code)] }} · {{ w.message }}</span>
       <button v-if="w.code === 'location_outlier'" class="primary min-h-8 text-xs" :disabled="busy"
         @click.stop="emit('edit-stop')">一键纠偏定位</button>
     </div>
-    <div v-if="stop.sources?.length" class="mt-3 rounded-xl bg-(--canvas) p-3">
-      <h4 class="text-xs font-semibold">推荐依据与出处</h4>
-      <SourceList :sources="stop.sources" />
-    </div>
-    <p v-else class="muted mt-3 rounded-lg bg-(--canvas) px-3 py-2 text-xs leading-relaxed">
-      暂无外部原帖引用 · 可点击上方「检查当天安排」补全高德核验，或在「攻略知识库」导入小红书笔记
-    </p>
+    <VisitEvidence :stop="stop" :day-index="dayIndex" :index="index"
+      @locate="emit('locate')" @check="emit('check')" @relations="emit('relations')" />
     <fieldset :disabled="busy" class="mt-4 flex flex-wrap items-center gap-2 border-t pt-3 text-xs muted" @click.stop>
       <label class="flex items-center gap-1">游览
         <input type="number" min="1" max="1440" required class="field min-h-9 w-[4.5rem] px-1.5 py-1"

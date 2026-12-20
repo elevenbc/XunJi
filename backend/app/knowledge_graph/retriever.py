@@ -4,7 +4,7 @@ import math
 import re
 from dataclasses import dataclass, field
 
-from ..planner.candidates import is_attraction_poi
+from ..planner.candidates import is_attraction_poi, normalize_poi_name
 from ..services.geo import is_domestic
 from ..storage.knowledge_repository import KnowledgeRepository
 from .city_graph import CityKnowledgeGraph, ROUTE_RELATIONS, edge_label
@@ -19,6 +19,8 @@ class GraphRAGContext:
     weather_guidance: str = ""
     prompt_text: str = ""
     stats: dict = field(default_factory=dict)
+    gap_queries: list[str] = field(default_factory=list)
+    gap_hits: list[str] = field(default_factory=list)
 
 
 def _adverse_weather(forecasts: list, snow_activity: bool = False) -> bool:
@@ -106,10 +108,47 @@ def _prompt(context: GraphRAGContext) -> str:
     return "\n".join(lines)
 
 
+def _fill_gaps(graph, context, selected, ranked, goals, excluded, adverse):
+    """One bounded second pass over this city's graph, never across homonymous cities."""
+    def reliable(key):
+        poi = graph.pois[key]
+        return (poi["sources"] and is_domestic(poi["longitude"], poi["latitude"])
+                and not any(x and x in poi["name"] for x in excluded))
+
+    def matches(key, term):
+        poi = graph.pois[key]
+        if term == "雨天室内":
+            return any(x in " ".join([poi["name"], poi["category"], *poi["tags"]])
+                       for x in ("室内", "博物馆", "科技馆", "美术馆", "纪念馆"))
+        return term in normalize_poi_name(poi["name"]) or term in poi["tags"]
+
+    terms = list(dict.fromkeys(normalize_poi_name(t) for t in goals if t))
+    if adverse:
+        terms.insert(0, "雨天室内")
+    for term in terms:
+        if len(context.gap_queries) >= 4:
+            break
+        if (len(term) < 2 or any(x and x in term for x in excluded)
+                or any(reliable(k) and matches(k, term) for k in selected)):
+            continue
+        context.gap_queries.append(term)
+        seed = next((k for k in ranked if k not in selected and reliable(k) and matches(k, term)), None)
+        if seed is None:
+            continue
+        selected.append(seed)
+        context.gap_hits.append(graph.pois[seed]["name"])
+        # Co-mentions alone cannot justify a nearby recommendation.
+        nearby = next((k for k in ranked if k not in selected and graph.graph.has_edge(seed, k, "NEAR_BY")
+                       and reliable(k)), None)
+        if nearby:
+            selected.append(nearby)
+
+
 def retrieve_city_subgraph(
     city: str, *, preferences: list[str] | None = None, weather_forecasts: list | None = None,
     free_text: str = "", repository: KnowledgeRepository | None = None,
     allow_shopping: bool = False, top_k_pois: int = 12, top_k_pairs: int = 8,
+    goals: list[str] | None = None, exclusions: list[str] | None = None,
 ) -> GraphRAGContext:
     graph = CityKnowledgeGraph(city, repository)
     context = GraphRAGContext(city=graph.city, stats=graph.stats())
@@ -124,9 +163,12 @@ def retrieve_city_subgraph(
     query = free_text.strip().casefold()
     scores = {key: _score(poi, graph.route_degree(key), prefs, query, adverse)
               for key, poi in graph.pois.items()
-              if is_attraction_poi(poi["name"], poi["category"], allow_shopping=allow_shopping)}
+              if is_attraction_poi(poi["name"], poi["category"], allow_shopping=allow_shopping)
+              and not any(x and x in poi["name"] for x in exclusions or [])}
     ranked = sorted(scores, key=lambda key: (-scores[key], key))
     selected = _expand(graph, ranked, top_k_pois)
+    if goals is not None:
+        _fill_gaps(graph, context, selected, ranked, goals, exclusions or [], adverse)
     for key in selected:
         poi = graph.pois[key]
         context.selected_pois.append(poi)

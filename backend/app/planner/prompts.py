@@ -82,6 +82,7 @@ def build_planner_user_prompt(
         f"请用{target}生成行程，保留 JSON 字段名和城市名。日期 {request.start_date} 至 "
         f"{request.end_date}，共 {request.travel_days} 天。",
         f"交通方式：{brief.travel_mode}，住宿偏好：{request.accommodation}",
+        "每日时间约束（分钟，空缺表示未设上限）：" + request.timing.model_dump_json(exclude_none=True),
         f"偏好：{'、'.join(request.preferences) or '无'}。",
     ])
     lines.append("意图拆解：" + json.dumps(brief.model_dump(exclude={"guide_queries", "spot_queries"}), ensure_ascii=False))
@@ -142,7 +143,7 @@ def build_draft_system_prompt(brief: PlanningBrief, *, multi_day_scenic: bool = 
     return "\n".join(modules)
 
 
-def draft_messages(request, brief, skeleton, registry, weather, graph, memory):
+def draft_messages(request, brief, skeleton, registry, weather, graph, memory, previous=None):
     multi = any(a.zone == b.zone and (a.sub_attraction_queries or b.sub_attraction_queries)
                 for a, b in zip(skeleton.days, skeleton.days[1:]))
     candidates = [
@@ -150,10 +151,14 @@ def draft_messages(request, brief, skeleton, registry, weather, graph, memory):
         for c in registry.by_id.values() if c.role != "hub" and c.location
     ]
     payload = {
-        "request": request.model_dump(exclude={"user_id"}), "brief": brief.model_dump(exclude={"guide_queries", "spot_queries"}),
+        "request": request.model_dump(exclude={"user_id", "compare_routes"}),
+        "brief": brief.model_dump(exclude={"guide_queries", "spot_queries"}),
         "skeleton": skeleton.model_dump(), "候选列": ["ID(P景点/H酒店/M餐饮)", "名称", "城市", "片区", "餐段"],
         "candidates": candidates, "weather": [format_weather_context(city, days) for city, days in weather.items() if days],
         "graph": [value for value in graph.values() if value][:10], "memory": memory,
     }
+    if previous:
+        payload["前案"] = previous
+        payload["比较目标"] = "保留全部必去点，按新骨架减少最忙一天的负荷和长途接驳，避免重复前案。"
     return [{"role": "system", "content": build_draft_system_prompt(brief, multi_day_scenic=multi)},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))}]

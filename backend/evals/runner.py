@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+from math import ceil
 import os
 import shutil
 import socket
@@ -29,6 +30,9 @@ from app.planner.candidates import CandidateRegistry
 from app.planner.critic import check_plan_violations
 from app.planner.intent import build_rule_brief
 from app.planner.route_optimizer import compute_plan_distance_km
+from app.planner.review import PlanningState
+from app.planner.supervisor import Supervisor
+from app.services.timeline import TIME_CONFLICTS
 from app.services import domestic_trip_service as domestic
 from app.services.day_replanner import replan_day
 from app.services.llm_service import LLMResponse
@@ -240,7 +244,28 @@ async def _evaluate(case: EvalScenario, repository: KnowledgeRepository) -> dict
                 and stops[1].visit_duration == case.days[0][1].minutes
                 and stops[2].name == case.replacement.name and revised.days[1:] == plan.days[1:]
             )
+        # Retain detection on the frozen baseline, then exercise the same reviewer as generation.
+        state = PlanningState(plan, perf_counter() + 15)
+        checked = await Supervisor().run(state, maps)
+        def conflicts(value):
+            return Counter((d.date, w.code, d.attractions[w.attraction_index].name
+                           if w.attraction_index is not None else "")
+                           for d in value.days for w in d.warnings if w.code in TIME_CONFLICTS)
+        def locked(value):
+            return [(d.date, j, a.name) for d in value.days for j, a in enumerate(d.attractions) if a.locked]
+        before_errors, after_errors = conflicts(plan), conflicts(checked)
+        checks["final_check"] = (state.stop_reason not in {"deadline", "unavailable"}
+                                 and not (after_errors - before_errors) and locked(plan) == locked(checked)
+                                 and all(d.timeline and not d.schedule_stale for d in checked.days))
+        if case.expected_warning and case.expected_warning[0] == "closed_day":
+            checks["closure_repaired"] = not any(code == "closed_day" for _, code, _ in after_errors)
+        if case.expected_warning and case.expected_warning[0] == "insufficient_visit_time":
+            preview = await Supervisor().run(PlanningState(checked, perf_counter()+15), maps, preview_day=0)
+            checks["time_preview"] = (checked.days[0].start_time == "09:00" and
+                                      preview.days[0].start_time == "08:30" and not conflicts(preview))
         return {"passed": all(checks.values()), "checks": checks, "warnings": warnings,
+                "review": {"before": before_errors.total(), "after": after_errors.total(),
+                           "attempts": state.attempts, "accepted": state.version},
                 "quality": _quality(case, plan, metrics),
                 "graph_rag_hits": metrics.graph_rag_hits, "before_km": before, "after_km": after,
                 "reduction_pct": round(metrics.route_saved_km * 100 / before, 2) if before else 0.0}
@@ -280,7 +305,9 @@ def run_benchmark(*, include_staged=False) -> dict:
         values = [row[key] for row in rows if key in row]
         return round(mean(values), 3) if values else 0.0
 
+    times = sorted(row["elapsed_ms"] for row in rows)
     return {"summary": {
+        "p50_scenario_ms": times[ceil(len(times)*.50)-1], "p95_scenario_ms": times[ceil(len(times)*.95)-1],
         "total_scenarios": len(rows), "passed_scenarios": sum(row["passed"] for row in rows),
         "json_valid_rate": rate("json_valid"), "evidence_grounded_rate": rate("evidence_grounded"),
         "endpoint_satisfaction_rate": ratio("matched", "endpoints"), "focus_coverage_rate": ratio("addressed", "goals"),
@@ -301,6 +328,7 @@ def format_markdown_report(report: dict) -> str:
         "| ---: | ---: | ---: | ---: | ---: |",
         f"| {s['json_valid_rate']:.1%} | {s['evidence_grounded_rate']:.1%} | {s['conflict_detection_rate']:.1%} "
         f"| {s['graphrag_weather_hit_rate']:.1%} | {s['avg_scenario_ms']:.1f} ms |", "",
+        f"场景耗时 P50 {s['p50_scenario_ms']} ms，P95 {s['p95_scenario_ms']} ms。", "",
         "| 起终点满足 | 重点落实或解释 | 垃圾景点 | 无理由重复 | Critic 修复成功 |",
         "| ---: | ---: | ---: | ---: | ---: |",
         f"| {s['endpoint_satisfaction_rate']:.1%} | {s['focus_coverage_rate']:.1%} | {s['junk_poi_rate']:.1%} "

@@ -5,8 +5,9 @@ import inspect
 import json
 import math
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from time import perf_counter
@@ -17,9 +18,10 @@ from loguru import logger
 from openai import APITimeoutError as OpenAITimeout
 
 from ..knowledge_graph.retriever import GraphRAGContext, retrieve_city_subgraph
-from ..models.schemas import SourceReference, TripPlan, TripRequest
-from ..services.amap_service import get_amap_service
-from ..services.domestic_trip_service import recalculate_budget
+from ..models.schemas import PlanningReport, SourceReference, TripPlan, TripRequest
+from ..services.amap_service import AmapService, get_amap_service
+from ..services.domestic_trip_service import DomesticMapClient, recalculate_budget
+from ..services.decisions import ensure_visits
 from ..services.geo import is_domestic
 from ..services.knowledge_ingestion import poi_evidence
 from ..services.llm_service import LLMResponse, get_llm
@@ -27,20 +29,23 @@ from ..services.xhs_service import CityEvidence
 from ..storage.database import get_default_db_path
 from ..storage.knowledge_repository import KnowledgeRepository, merge_sources
 from .candidates import CandidateRegistry, amap_evidence, classify_poi_role, is_attraction_poi
-from .assembler import assemble_trip_plan, add_tradeoffs, plan_weather
-from .critic import apply_patches, check_plan_violations, critic_messages, quick_repair
-from .grounded import MapQueries, grounded_recall
+from .assembler import plan_weather
+from .grounded import MapQueries
 from .intent import PlanningBrief, parse_planning_intent
-from .prompts import (draft_messages, build_planner_user_prompt,
-                      format_hotel_context, format_weather_context)
-from .response_parser import parse_json_object, repair_json_with_llm
+from .prompts import build_planner_user_prompt, format_hotel_context, format_weather_context
+from .response_parser import repair_json_with_llm
 from .geo_verify import verify_and_relocate_plan_locations
-from .route_optimizer import optimize_plan_routes
-from .skeleton import build_route_skeleton
+from .route_optimizer import compute_plan_distance_km, optimize_plan_routes
+from .review import PlanningState
+from .supervisor import Supervisor
+from .comparison import Checkpoint, PendingChoice, start_comparison
 
 
 @dataclass
 class PlanningMetrics:
+    llm_calls: int = 0
+    gap_queries: int = 0
+    gap_hits: int = 0
     total_ms: int = 0
     stage_ms: dict[str, int] = field(default_factory=dict)
     stage_tokens: dict[str, int] = field(default_factory=dict)
@@ -61,9 +66,24 @@ class PlanningMetrics:
     quick_fixes: int = 0
     critic_triggered: bool = False
     critic_fixes: int = 0
+    review_attempts: int = 0
+    review_accepted: int = 0
+    review_stop: str = ""
+    review_refreshed: bool = False
+    review_unverified: int = 0
+    review_conflicts: int = 0
     budget_total: float = 0
 
+    def report(self, candidates, started):
+        return PlanningReport(
+            elapsed_ms=round((perf_counter()-started)*1000), stage_ms=self.stage_ms,
+            llm_calls=self.llm_calls, tokens=self.total_tokens,
+            graph_hits=sum(self.graph_rag_hits.values()), gap_queries=self.gap_queries, gap_hits=self.gap_hits,
+            candidates=candidates, verified_legs=self.verified_legs, review_attempts=self.review_attempts,
+            review_accepted=self.review_accepted, unverified=self.review_unverified, conflicts=self.review_conflicts)
+
     def record(self, response: LLMResponse) -> None:
+        self.llm_calls += 1
         self.prompt_tokens += getattr(response, "prompt_tokens", 0)
         self.completion_tokens += getattr(response, "completion_tokens", 0)
         self.total_tokens += getattr(response, "total_tokens", 0)
@@ -212,10 +232,17 @@ def _focus_candidates(city, terms, results, brief, city_limit):
 
 class DomesticTripPlanner:
     def __init__(self, llm=None, amap_service=None, knowledge_repository: KnowledgeRepository | None = None,
-                 *, intent_llm=None):
+                 *, intent_llm=None, verification_factory=None):
         self.intent_llm = intent_llm
         self.llm = llm if llm is not None else get_llm()
         self.amap_service = amap_service if amap_service is not None else get_amap_service()
+        # An injected offline provider must never fall through to a live map account.
+        self.verification_factory = verification_factory
+        if verification_factory is None and amap_service is None:
+            self.verification_factory = DomesticMapClient
+        elif verification_factory is None and isinstance(amap_service, AmapService):
+            self.verification_factory = lambda: DomesticMapClient(api_key=amap_service.api_key)
+        self.supervisor = Supervisor()
         self.knowledge_repository = knowledge_repository
         self._metrics = ContextVar("planning_metrics", default=None)
         self._last_completed = None
@@ -224,7 +251,8 @@ class DomesticTripPlanner:
     def last_metrics(self) -> PlanningMetrics | None:
         return self._metrics.get() or self._last_completed
 
-    def _retrieve_graph(self, city: str, request: TripRequest, forecasts: list, allow_shopping: bool) -> GraphRAGContext:
+    def _retrieve_graph(self, city: str, request: TripRequest, forecasts: list, allow_shopping: bool,
+                        goals=None, exclusions=None) -> GraphRAGContext:
         repository = self.knowledge_repository
         if repository is None:
             # A real collection initializes SQLite. Read-only recall should never
@@ -234,7 +262,7 @@ class DomesticTripPlanner:
             repository = KnowledgeRepository(read_only=True)
         return retrieve_city_subgraph(
             city, preferences=request.preferences, weather_forecasts=forecasts, allow_shopping=allow_shopping,
-            free_text=request.free_text_input or "", repository=repository,
+            free_text=request.free_text_input or "", repository=repository, goals=goals, exclusions=exclusions,
         )
 
     async def _collect_city(self, city: str, request: TripRequest, evidence: CityEvidence, metrics: PlanningMetrics,
@@ -326,6 +354,7 @@ class DomesticTripPlanner:
 
         async def invoke():
             if not hasattr(self.llm, "ainvoke"):
+                metrics.llm_calls += 1
                 return await asyncio.to_thread(self.llm.invoke, messages, **options)
             response = await self.llm.ainvoke(messages, **options)
             metrics.record(response)
@@ -350,16 +379,20 @@ class DomesticTripPlanner:
                     raise
                 metrics.fallbacks.append("timeout_retry")
 
-    async def _graphs(self, cities, request, weather, registry, graph, metrics, evidence=None):
+    async def _graphs(self, cities, request, weather, registry, graph, metrics, evidence=None, *, brief=None):
         for city in dict.fromkeys(cities):
             if city in graph:
                 continue
             metrics.graph_rag_hits[city] = 0
             try:
+                goals = self.supervisor.research.gaps(brief, registry, city) if brief else None
                 context = await asyncio.to_thread(
-                    self._retrieve_graph, city, request, weather.get(city, []), registry.allow_shopping)
+                    self._retrieve_graph, city, request, weather.get(city, []), registry.allow_shopping,
+                    goals, brief.exclusions if brief else None)
+                metrics.gap_queries += len(context.gap_queries)
+                metrics.gap_hits += len(context.gap_hits)
                 for name, item in poi_evidence(context.selected_pois).items():
-                    if not evidence or name not in evidence.get(city, {}):
+                    if not evidence or name not in evidence.get(city, {}) or name in context.gap_hits:
                         registry.register_evidence(city, name, item)
                 graph[city] = context.prompt_text
                 metrics.graph_rag_hits[city] = len(context.selected_pois)
@@ -367,7 +400,8 @@ class DomesticTripPlanner:
                 logger.warning("Graph retrieval failed city={} error={}", city, type(exc).__name__)
                 metrics.fallbacks.append(f"graph_rag:{city}")
 
-    async def plan_trip(self, request: TripRequest, progress_callback=None) -> TripPlan:
+    async def plan_trip(self, request: TripRequest, progress_callback=None, *,
+                        checkpoint: Checkpoint | None = None) -> TripPlan | PendingChoice:
         started = perf_counter()
         total_budget = float(os.getenv("TRIP_PLANNER_TIMEOUT", "180"))
         deadline = started + total_budget
@@ -375,17 +409,17 @@ class DomesticTripPlanner:
         self._metrics.set(metrics)
         try:
             async with asyncio.timeout(total_budget):
-                return await self._run(request, progress_callback, deadline, metrics)
+                return await self._run(request, progress_callback, deadline, metrics, checkpoint, started)
         finally:
             metrics.total_ms = round((perf_counter() - started) * 1000)
             self._last_completed = metrics
             summary = asdict(metrics)
             logger.bind(planning_metrics=summary).info("Domestic planning metrics {}", summary)
 
-    async def _run(self, request, progress, deadline, metrics):
+    async def _run(self, request, progress, deadline, metrics, checkpoint, started):
         if not request.cities:
             raise ValueError("请至少选择一个目的地城市。")
-        maps = MapQueries(self.amap_service, deadline)
+        maps = MapQueries(self.amap_service, deadline, reuse=bool(request.compare_routes and checkpoint))
         await _progress(progress, "intent_analysis", "正在分析目的地、重点和出行限制…", 12)
         with metrics.stage("intent"):
             brief = await parse_planning_intent(request, self.intent_llm, on_response=metrics.record)
@@ -407,7 +441,7 @@ class DomesticTripPlanner:
             places = list(evidence)
             if brief.route_mode == "regional_loop" or brief.scope != "city":
                 places += brief.requested_spots[:10]
-            await self._graphs(places, request, weather, registry, graph, metrics, evidence)
+            await self._graphs(places, request, weather, registry, graph, metrics, evidence, brief=brief)
         with metrics.stage("memory"):
             memory = await _memory(request, metrics)
         prompt = build_planner_user_prompt(
@@ -416,6 +450,54 @@ class DomesticTripPlanner:
             hotels, memory, graph_context=graph, brief=brief)
         prompt += "".join("\n" + context for city, context in graph.items() if city not in evidence and context)
 
+        async def notify(stage, message, pct):
+            await _progress(progress, stage, message, pct)
+
+        shared_client = None
+        primary = None
+        started_primary = False
+
+        async def build(baseline):
+            nonlocal primary, started_primary
+            alternate = baseline is not None
+            if not alternate:
+                started_primary = True
+            stats = PlanningMetrics() if alternate else metrics
+            instruction = prompt
+            if alternate:
+                previous = [[d.zone, d.overnight_zone, [s.name for s in d.attractions]]
+                            for d in baseline.days]
+                instruction += ("\n生成一条不同的轻松路线，优先降低最忙一天的负荷和最长车程。保留日期、"
+                                "起终点、指定城市天数、必去点与禁忌，不能靠删掉重点或隐瞒车程达成。"
+                                "前案的片区、过夜地及游览顺序供比较：" + json.dumps(previous, ensure_ascii=False))
+            branch_started = perf_counter() if alternate else started
+            plan = await self._branch(
+                request, None if alternate else progress, deadline, stats, maps, brief,
+                deepcopy(registry) if checkpoint else registry, evidence, weather.copy(), graph.copy(),
+                memory, instruction, branch_started, previous if alternate else None, shared_client)
+            if not alternate:
+                primary = plan
+            return plan
+
+        if request.compare_routes and checkpoint:
+            # Both branches use the same request-local POI and route caches. Close before pausing.
+            context = self.verification_factory() if self.verification_factory else nullcontext()
+            async with context as shared_client:
+                try:
+                    return await start_comparison(checkpoint, build, deadline, notify)
+                except Exception as exc:
+                    if not started_primary:
+                        # Storage may be unavailable before the first node starts. Never replay a paid call.
+                        await build(None)
+                    if primary is None:
+                        raise
+                    logger.warning("Route comparison unavailable: {}", type(exc).__name__)
+                    primary.collection_notices.append("暂时无法比较备选路线，已保留综合安排。")
+                    return primary
+        return await build(None)
+
+    async def _branch(self, request, progress, deadline, metrics, maps, brief, registry, evidence,
+                      weather, graph, memory, prompt, started, previous=None, shared_client=None):
         async def generate(messages):
             with metrics.stage("llm"):
                 return await self._generate(messages, deadline, metrics)
@@ -429,7 +511,7 @@ class DomesticTripPlanner:
 
         await _progress(progress, "route_skeleton", "正在核验关键车程并拆分每日路线…", 38)
         with metrics.stage("skeleton"):
-            route = await build_route_skeleton(request, brief, prompt, registry, maps, generate, repair)
+            route = await self.supervisor.route.skeleton(request, brief, prompt, registry, maps, generate, repair, metrics)
 
         if isinstance(route, TripPlan):
             # Legacy providers can return the entire trip on the first call.
@@ -443,75 +525,63 @@ class DomesticTripPlanner:
                 plan.focus_notes = (request.free_text_input or "").strip()
                 plan.collection_notices = []
         else:
-            metrics.skeleton_days = len(route.days)
-            metrics.verified_legs = sum(d.verified_distance_km is not None for d in route.days)
+            async def report(stage, message, progress_pct):
+                await _progress(progress, stage, message, progress_pct)
+
             await _progress(progress, "accommodation_search", "正在按夜宿地、游玩片区查询酒店、餐饮与子景点…", 55)
             with metrics.stage("grounded_recall"):
-                await grounded_recall(route, brief, registry, maps, weather)
-                await _progress(progress, "weather_search", "正在匹配途经城市的实际预报和攻略…", 67)
-                places = [*route.cities, *(d.zone for d in route.days if d.sub_attraction_queries)]
-                await self._graphs(places, request, weather, registry, graph, metrics)
+                await self.supervisor.research.recall(request, brief, route, registry, maps, weather,
+                                                      graph, metrics, self._graphs, report)
             await _progress(progress, "planning", "正在安排每日游览和餐饮…", 75)
-            with metrics.stage("draft"):
-                raw = await self._generate(draft_messages(request, brief, route, registry, weather, graph, memory),
-                                           deadline, metrics)
-            with metrics.stage("parse"):
-                def assemble(text):
-                    return assemble_trip_plan(parse_json_object(text), request, brief, route, registry, weather)
-
-                try:
-                    plan = assemble(raw)
-                except ValueError:
-                    plan = assemble(await repair(raw))
+            plan = await self.supervisor.schedule.draft(request, brief, route, registry, weather, graph,
+                                                        memory, deadline, metrics, self._generate, repair, previous)
             await _progress(progress, "plan_repair", "正在检查重复景点、住宿和重点需求…", 86)
             with metrics.stage("critic"):
-                plan = await self._repair_plan(plan, request, brief, route, registry, metrics, deadline)
+                plan = await self.supervisor.critic.repair_structure(
+                    plan, request, brief, route, registry, metrics, deadline, self._generate)
 
         plan.collection_notices.extend(items.notice for items in evidence.values() if items.notice)
+        for day in plan.days:
+            day.timing = request.timing.model_copy()
+            day.timeline = None
+            day.wait_before = {}
+            day.schedule_stale = True
         with metrics.stage("geo_verify"):
-            await verify_and_relocate_plan_locations(plan, self.amap_service)
+            # Once a draft exists, reserve time to return it even when maps stall.
+            try:
+                async with asyncio.timeout(max(0, deadline - perf_counter() - 1)):
+                    await verify_and_relocate_plan_locations(plan, self.amap_service)
+            except TimeoutError:
+                metrics.fallbacks.append("geo_verify")
+                plan.collection_notices.append("地理纠偏未全部完成，请核对地图。")
+        ensure_visits(plan, initial=True)
         with metrics.stage("route_optimize"):
             plan, stats = optimize_plan_routes(plan)
             metrics.route_distance_before_km = stats["before_km"]
             metrics.route_distance_after_km = stats["after_km"]
             metrics.route_saved_km = stats["saved_km"]
+        if self.verification_factory:
+            await _progress(progress, "feasibility_check", "正在核对接驳、开放时间并复核调整方案…", 90)
+            with metrics.stage("feasibility"):
+                state = PlanningState(plan, deadline, request, brief, None if isinstance(route, TripPlan) else route,
+                                      registry, attempts=int(metrics.critic_triggered))
+                context = nullcontext(shared_client) if shared_client is not None else self.verification_factory()
+                async with context as client:
+                    if isinstance(getattr(client, "anchors", None), dict):
+                        client.anchors.update(maps.anchors)
+                    plan = await self.supervisor.run(state, client)
+                metrics.review_attempts = state.attempts
+                metrics.review_accepted = state.version
+                metrics.review_stop = state.stop_reason
+                metrics.review_refreshed = state.refreshed
+                metrics.review_unverified = sum(i.status == "WARN_UNVERIFIED" for i in state.issues)
+                metrics.review_conflicts = sum(i.status == "FAIL_HARD" for i in state.issues)
+                if state.changes:
+                    metrics.route_distance_after_km = compute_plan_distance_km(plan)
+                    metrics.route_saved_km = round(metrics.route_distance_before_km - metrics.route_distance_after_km, 3)
+                    plan.collection_notices.extend(f"时间核验后已调整：{change}" for change in state.changes)
         with metrics.stage("budget"):
             recalculate_budget(plan)
             metrics.budget_total = plan.budget.total
-        return plan
-
-    async def _repair_plan(self, plan, request, brief, route, registry, metrics, deadline):
-        def check():
-            return check_plan_violations(plan, request, brief, route, registry)
-
-        metrics.violations_before = len(check())
-        quick_repair(plan, brief, registry)
-        issues = check()
-        metrics.quick_fixes = max(0, metrics.violations_before - len(issues))
-        if deadline - perf_counter() >= 15 and any(v.repairable and v.severity == "error" for v in issues):
-            metrics.critic_triggered = True
-            try:
-                raw = await self._generate(critic_messages(plan, issues, registry),
-                                           min(deadline-1, perf_counter()+25), metrics, retry=False)
-                plan = apply_patches(plan, json.loads(raw), request, brief, route, registry)
-                metrics.critic_fixes = len(issues) - len(check())
-            except Exception as exc:
-                logger.warning("Optional critic failed error={}", type(exc).__name__)
-                metrics.fallbacks.append("critic")
-        reasons = list(plan.planning_brief["tradeoffs"])
-        for day in plan.days:
-            if not day.attractions and day.day_type in ("sightseeing", "mixed"):
-                day.day_type = "transfer" if day.is_transfer_day else "rest"
-                day.description = "保留转场时间" if day.is_transfer_day else "自由休整"
-                reasons.append(f"第{day.day_index+1}天没有可核验的游览点，改为{day.description}，可临行前补充同区景点。")
-        remaining = check()
-        for violation in remaining:
-            if violation.code == "UNADDRESSED_FOCUS":
-                goal = violation.message.removeprefix("未落实或解释")
-                reasons.append(f"{goal}未排入本次路线，现有行程未能兼顾，建议另留一天或替换同区游览项目。")
-            else:
-                plan.collection_notices.append(violation.message)
-        add_tradeoffs(plan, reasons)
-        metrics.violation_codes = [v.code for v in check()]
-        metrics.violations_after = len(metrics.violation_codes)
+        plan.planning_report = metrics.report(len(registry.by_id), started)
         return plan

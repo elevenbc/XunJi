@@ -60,6 +60,13 @@ def initialize_database(db_path: Path | str) -> None:
                 created_at TEXT NOT NULL,
                 UNIQUE(plan_id, revision)
             );
+            CREATE TABLE IF NOT EXISTS trip_repair_proofs (
+                plan_id TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                digest TEXT NOT NULL,
+                PRIMARY KEY(plan_id, revision, digest),
+                FOREIGN KEY(plan_id, revision) REFERENCES trip_revisions(plan_id, revision) ON DELETE CASCADE
+            );
             CREATE TABLE IF NOT EXISTS user_memory (
                 user_id TEXT,
                 memory_id TEXT PRIMARY KEY,

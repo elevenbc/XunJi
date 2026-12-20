@@ -132,6 +132,8 @@ def optimize_day_order(day: DayPlan, *, min_saving_km: float = 0.3,
     for i in movable:
         result.attractions[slots[i - offset]] = stops[best[i] - offset]
     result.schedule_stale = True
+    result.wait_before.clear()
+    result.timeline = None
     return result, True
 
 
@@ -230,6 +232,8 @@ def _cluster(days: list[DayPlan]) -> int:
             if day.attractions[index] is not stops[stop]:
                 day.attractions[index] = stops[stop]
                 day.schedule_stale = True
+                day.wait_before = {}
+                day.timeline = None
     return swaps
 
 

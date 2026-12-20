@@ -98,16 +98,19 @@ class TripRepository:
         initialize_database(self.db_path)
 
     def upsert_task(self, task_record: dict, *, revision_summary: str | None = None,
-                    expected_revision: int | None = None) -> None:
+                    expected_revision: int | None = None, expected_status: str | None = None) -> None:
         """A non-None summary appends the result snapshot in the same transaction."""
         values = _task_values(task_record)
         with connect(self.db_path) as db:
-            if expected_revision is not None:
+            if expected_revision is not None or expected_status is not None:
                 # Serialize the revision check and write, even across separate connections.
                 db.execute("BEGIN IMMEDIATE")
-                row = db.execute("SELECT result_json FROM trip_tasks WHERE task_id=?",
+                row = db.execute("SELECT result_json, status FROM trip_tasks WHERE task_id=?",
                                  (values["task_id"],)).fetchone()
-                if not row or not row[0] or json.loads(row[0]).get("revision", 1) != expected_revision:
+                if not row or (expected_status is not None and row["status"] != expected_status):
+                    raise RevisionConflict()
+                if expected_revision is not None and (
+                        not row["result_json"] or json.loads(row["result_json"]).get("revision", 1) != expected_revision):
                     raise RevisionConflict()
 
             db.execute(_INSERT_TASK + """
@@ -122,6 +125,22 @@ class TripRepository:
                 result = task_record["result"]
                 _insert_revision(db, values["plan_id"], result.get("revision", 1), result["data"],
                                  result.get("graph_data"), revision_summary, values["updated_at"])
+                db.execute("DELETE FROM trip_repair_proofs WHERE plan_id=? AND revision<?",
+                           (values["plan_id"], result.get("revision", 1)))
+
+    def remember_repair(self, plan_id: str, revision: int, digest: str):
+        # A preview stores only a checksum, never the proposed itinerary or the explanation.
+        with connect(self.db_path) as db:
+            db.execute("""INSERT OR IGNORE INTO trip_repair_proofs
+                       SELECT plan_id, revision, ? FROM trip_revisions
+                       WHERE plan_id=? AND revision=? AND revision=(
+                           SELECT max(revision) FROM trip_revisions WHERE plan_id=?)""",
+                       (digest, plan_id, revision, plan_id))
+
+    def repair_proofs(self, plan_id: str, revision: int) -> set[str]:
+        with connect(self.db_path) as db:
+            return {row[0] for row in db.execute(
+                "SELECT digest FROM trip_repair_proofs WHERE plan_id=? AND revision=?", (plan_id, revision))}
 
     def get_task(self, task_id: str) -> dict | None:
         with connect(self.db_path) as db:
@@ -146,7 +165,7 @@ class TripRepository:
             return db.execute("""
                 UPDATE trip_tasks SET status='failed', stage='failed', progress=100,
                     message=?, error=?, updated_at=?
-                WHERE status NOT IN ('completed', 'failed')
+                WHERE status NOT IN ('completed', 'failed', 'waiting')
             """, (reason, reason, datetime.now().isoformat())).rowcount
 
     def list_history_items(self, limit: int = 10) -> list[dict]:

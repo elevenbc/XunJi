@@ -7,6 +7,7 @@ from loguru import logger
 from typing import Dict, Any, List
 from ..knowledge_graph.city_graph import source_id
 from ..models.schemas import TripPlan
+from .timeline import warning_kind
 
 
 # ============ 节点颜色配置 ============
@@ -21,6 +22,8 @@ NODE_COLORS = {
     "preference": "#B37FEB",   # 紫色 - 偏好
     "risk":       "#FF4D4F",
     "source":     "#13C2C2",
+    "unknown":    "#D97706",
+    "notice":     "#64748B",
 }
 
 NODE_SIZES = {
@@ -34,6 +37,8 @@ NODE_SIZES = {
     "preference": 30,
     "risk":       26,
     "source":     23,
+    "unknown":    26,
+    "notice":     21,
 }
 
 # ============ 多语言翻译表 ============
@@ -44,6 +49,7 @@ _I18N: Dict[str, Dict[str, str]] = {
         "cat_hotel": "酒店", "cat_meal": "餐饮", "cat_weather": "天气",
         "cat_budget": "预算", "cat_preference": "偏好/建议",
         "cat_risk": "风险提醒", "cat_source": "来源证据",
+        "cat_unknown": "待核实", "cat_notice": "建议与说明",
         "edge_route": "路程 {min}分钟", "edge_warning": "提醒", "edge_source": "来源",
         # 边标签
         "edge_itinerary": "行程", "edge_visit": "游览", "edge_next": "下一站",
@@ -65,6 +71,7 @@ _I18N: Dict[str, Dict[str, str]] = {
         "cat_hotel": "Hotel", "cat_meal": "Dining", "cat_weather": "Weather",
         "cat_budget": "Budget", "cat_preference": "Tips",
         "cat_risk": "Risk alerts", "cat_source": "Sources",
+        "cat_unknown": "Unverified", "cat_notice": "Notes",
         "edge_route": "Travel {min} min", "edge_warning": "Alert", "edge_source": "Source",
         "edge_itinerary": "Itinerary", "edge_visit": "Visit", "edge_next": "Next",
         "edge_checkin": "Check-in", "edge_weather": "Weather", "edge_budget": "Budget",
@@ -82,6 +89,7 @@ _I18N: Dict[str, Dict[str, str]] = {
         "cat_hotel": "ホテル", "cat_meal": "グルメ", "cat_weather": "天気",
         "cat_budget": "予算", "cat_preference": "おすすめ",
         "cat_risk": "注意事項", "cat_source": "情報源",
+        "cat_unknown": "要確認", "cat_notice": "補足",
         "edge_route": "移動 {min}分", "edge_warning": "注意", "edge_source": "出典",
         "edge_itinerary": "旅程", "edge_visit": "観光", "edge_next": "次へ",
         "edge_checkin": "宿泊", "edge_weather": "天気", "edge_budget": "予算",
@@ -104,6 +112,16 @@ def _t(key: str, lang: str, **kwargs: Any) -> str:
     if kwargs:
         return template.format(**kwargs)
     return template
+
+
+def _category(warning):
+    level = warning_kind(warning.code)
+    if level == "unknown":
+        return "unknown"
+    if level == "notice" and (warning.severity == "info" or warning.code in {
+            "busy_day", "long_transfer", "overnight_review", "locked_review", "estimate_notice"}):
+        return "notice"
+    return "risk"  # Preserve legacy warnings without counting them as confirmed conflicts.
 
 
 def build_knowledge_graph(trip_plan: TripPlan, language: str = "zh") -> Dict[str, Any]:
@@ -138,12 +156,13 @@ def build_knowledge_graph(trip_plan: TripPlan, language: str = "zh") -> Dict[str
         node_ids.add(nid)
         style = {"color": NODE_COLORS[kind]}
         if metadata.get("has_warning"):
-            style.update(borderColor=NODE_COLORS["risk"], borderWidth=3)
+            style.update(borderColor=NODE_COLORS["unknown" if metadata.get("warning_kind") == "unknown" else "risk"],
+                         borderWidth=3)
         nodes.append({
             "id": nid,
             "name": name,
             "category": cat_map[kind],
-            "node_type": kind,
+            "node_type": "risk" if kind == "unknown" else kind,
             "symbolSize": NODE_SIZES[kind],
             "itemStyle": style,
             "value": extra_value,
@@ -184,7 +203,8 @@ def build_knowledge_graph(trip_plan: TripPlan, language: str = "zh") -> Dict[str
         add_edge(parent_id, day_id, _t("edge_itinerary", lang))
 
         # ---- 景点 ----
-        attr_ids = [f"attr_{day.day_index}_{i}_{attr.name}" for i, attr in enumerate(day.attractions)]
+        attr_ids = [f"visit_{attr.visit_id}" if attr.visit_id else f"attr_{day.day_index}_{i}_{attr.name}"
+                    for i, attr in enumerate(day.attractions)]
         for i, attr in enumerate(day.attractions):
             attr_id = attr_ids[i]
             value_parts = []
@@ -194,12 +214,16 @@ def build_knowledge_graph(trip_plan: TripPlan, language: str = "zh") -> Dict[str
                 value_parts.append(_t("visit_duration", lang, min=attr.visit_duration))
             if attr.ticket_price:
                 value_parts.append(_t("ticket_price", lang, price=attr.ticket_price))
-            warnings = [w.message for w in day.warnings if w.attraction_index == i]
+            alerts = [w for w in day.warnings if w.attraction_index == i]
+            kinds = {warning_kind(w.code) for w in alerts}
+            level = next((key for key in ("conflict", "unknown", "notice") if key in kinds), None)
             sources = {source_id(ref.url, ref.title, ref.fetched_at): ref for ref in attr.sources}
             add_node(attr_id, attr.name, "attraction", " | ".join(value_parts),
                      day_index=day.day_index, attraction_index=i, location=attr.location.model_dump(),
                      reservation_required=attr.reservation_required, reservation_tips=attr.reservation_tips,
-                     sources_count=len(sources), has_warning=bool(warnings), warnings=warnings)
+                     visit_id=attr.visit_id, sources_count=len(sources), warning_kind=level,
+                     has_warning=any(_category(w) != "notice" for w in alerts),
+                     warnings=[w.message for w in alerts])
             add_edge(day_id, attr_id, _t("edge_visit", lang))
             for nid, ref in sources.items():
                 add_node(nid, ref.title or ref.url or ref.kind, "source", ref.url,
@@ -217,8 +241,10 @@ def build_knowledge_graph(trip_plan: TripPlan, language: str = "zh") -> Dict[str
             index = warning.attraction_index
             target = attr_ids[index] if index is not None and 0 <= index < len(attr_ids) else day_id
             risk_id = f"risk_{day.day_index}_{j}"
-            add_node(risk_id, warning.message[:30], "risk", warning.message, day_index=day.day_index,
-                     attraction_index=index, code=warning.code, severity=warning.severity)
+            level = warning_kind(warning.code)
+            kind = _category(warning)
+            add_node(risk_id, warning.message[:30], kind, warning.message, day_index=day.day_index,
+                     warning_kind=level, attraction_index=index, code=warning.code, severity=warning.severity)
             add_edge(target, risk_id, _t("edge_warning", lang), edge_type="warning")
 
         # ---- 酒店 ----

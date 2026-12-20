@@ -83,6 +83,9 @@ def _weekly_day(text: str, weekday: int) -> Optional[list[Window]]:
         if periods is None:
             return None
         if weekday in selected_days:
+            if found and bool(matched) != bool(periods):
+                # A closure and an opening for the same weekday are contradictory.
+                return None
             found = True
             matched.extend(periods)
     return sorted(matched) if found else None

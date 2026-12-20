@@ -149,7 +149,8 @@ function routeMarkers(route: Route) {
   if (start) {
     const background = shared ? 'linear-gradient(110deg,#059669 48%,#4f46e5 52%)' : '#059669'
     markers.push(makeMarker(start.position, prefix + (shared ? '起/终' : '起'), all.value ? color : background,
-      () => showPopup(start.position, '当日起点 · ' + start.label + ' (' + (day.start_time || '09:00') + ' 出发)',
+      () => showPopup(start.position, '当日起点 · ' + start.label + ' (' +
+        (day.timeline ? day.timeline.suggested_departure || '待定' : day.start_time || '09:00') + ' 出发)',
         shared ? '当日终点 · ' + end?.label : start.address)))
   }
   if (end && !shared) {

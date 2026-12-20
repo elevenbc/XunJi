@@ -5,23 +5,29 @@ import json
 import os
 import uuid
 from contextlib import aclosing
+from time import perf_counter
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 from loguru import logger
 
 from ...agents.trip_planner_agent import get_trip_planner_agent
-from ...models.schemas import TripDayRequest, TripPlan, TripPlanResponse, TripRequest, TripSaveRequest
+from ...models.schemas import ImpactRequest, TripDayRequest, TripPlan, TripPlanResponse, TripRequest, TripSaveRequest
 from ...planner.route_optimizer import optimize_plan_routes
+from ...planner.review import PlanningState
+from ...planner.comparison import Checkpoint, PendingChoice, RouteChoice, clear_comparison, resume_comparison
+from ...planner.supervisor import Supervisor
 from ...planner.geo_verify import plan_mode
-from ...services.domestic_trip_service import DomesticMapClient, check_day, check_plan, recalculate_budget
+from ...services.domestic_trip_service import DomesticMapClient, check_day, check_days, check_plan, recalculate_budget
 from ...services.knowledge_graph_service import build_knowledge_graph
+from ...services.decisions import ensure_visits, reconcile_visits
 from ...services.task_manager import TripTaskManager
 from ...services.xhs_service import XHSCookieExpiredError
 from ...storage.trip_repository import RevisionConflict
 
 
 task_manager = TripTaskManager()
+_confirming: set[str] = set()
 
 
 router = APIRouter(prefix="/trip", tags=["旅行规划"])
@@ -34,7 +40,7 @@ router = APIRouter(prefix="/trip", tags=["旅行规划"])
 )
 async def plan_trip(request: TripRequest):
     """提交旅行规划任务（立即返回 task_id）。"""
-    task_id = str(uuid.uuid4())[:8]
+    task_id = uuid.uuid4().hex if request.compare_routes else str(uuid.uuid4())[:8]
     task_manager.create_task(task_id, request_payload=request.model_dump(mode="json"))
     logger.info("收到旅行规划请求 {}", task_id)
 
@@ -69,7 +75,8 @@ async def _save_preferences_after_trip(user_id: str, request: TripRequest, trip_
             f"额外要求: {request.free_text_input or '无'}"
         )
         if hasattr(trip_plan, "model_dump"):
-            trip_content = json.dumps(trip_plan.model_dump(mode="json"), ensure_ascii=False)
+            trip_content = json.dumps(trip_plan.model_dump(mode="json", exclude={"decisions", "planning_report"}),
+                                      ensure_ascii=False)
         else:
             trip_content = str(trip_plan)
 
@@ -81,6 +88,52 @@ async def _save_preferences_after_trip(user_id: str, request: TripRequest, trip_
         logger.info("偏好记忆已更新，新增/合并 {} 条", len(prefs))
     except Exception as e:
         logger.warning("偏好记忆提取失败: {}", e)
+
+
+async def _complete(task_id, request, plan, checkpoint=None, *, confirming=False):
+    result = TripPlanResponse(
+        success=True, message="旅行计划生成成功", plan_id=task_id, data=plan,
+        graph_data=build_knowledge_graph(plan, language=request.language or "zh"),
+    )
+    task_manager.update_task(task_id, status="completed", stage="completed", progress=100,
+                             message=result.message, result=result, strict=bool(checkpoint),
+                             expected_status="waiting" if confirming else None)
+    user_id = (request.user_id or "").strip()
+    if user_id and os.getenv("ENABLE_USER_MEMORY", "false").lower() == "true":
+        asyncio.create_task(_save_preferences_after_trip(user_id, request, plan))
+    if checkpoint:
+        try:
+            await clear_comparison(checkpoint)
+        except Exception:
+            logger.warning("无法清理路线检查点 {}", task_id)
+    return result
+
+
+@router.post("/tasks/{task_id}/choice", response_model=TripPlanResponse, summary="确认路线并继续规划")
+async def choose_route(task_id: str, choice: RouteChoice):
+    task = task_manager.repository.get_task(task_id)
+    if task is None:
+        raise HTTPException(404, "任务不存在")
+    if task["status"] != "waiting" or task["is_preview"] or task_id in _confirming:
+        raise HTTPException(409, "当前任务无需重复确认，请刷新查看进度。")
+    _confirming.add(task_id)
+    try:
+        checkpoint = Checkpoint(task_manager.repository.db_path, task_id)
+        request = TripRequest.model_validate(task["request_payload"])
+        try:
+            plan = await resume_comparison(checkpoint, choice.route_id, check_plan)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return await _complete(task_id, request, plan, checkpoint, confirming=True)
+    except RevisionConflict as exc:
+        raise HTTPException(409, "任务已更新，请刷新查看已保存的行程。") from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("确认行程失败 {}", task_id)
+        raise HTTPException(503, "暂时无法完成确认，已保留路线，请稍后重试刚才选择的方案。") from exc
+    finally:
+        _confirming.discard(task_id)
 
 
 async def _run_trip_planning(task_id: str, request: TripRequest):
@@ -104,43 +157,18 @@ async def _run_trip_planning(task_id: str, request: TripRequest):
                 message=message,
             )
 
-        trip_plan = await agent.plan_trip(request, progress_callback=progress_callback)
+        checkpoint = Checkpoint(task_manager.repository.db_path, task_id) if request.compare_routes else None
+        options = {"checkpoint": checkpoint} if checkpoint else {}
+        trip_plan = await agent.plan_trip(request, progress_callback=progress_callback, **options)
+        if isinstance(trip_plan, PendingChoice):
+            task_manager.update_task(task_id, status="waiting", stage="route_choice", progress=94,
+                                     message="两条路线已准备好，请选择要保存的安排。",
+                                     result=trip_plan.payload, strict=True)
+            return
 
-        task_manager.update_task(task_id, stage="feasibility_check", progress=90,
-            message="正在查询国内景点开放时间与交通耗时（仅提示）...")
-        trip_plan = await check_plan(trip_plan)
-        recalculate_budget(trip_plan)
-
-        # 异步提取用户偏好到记忆库（不阻塞主流程）
-        _user_id = (getattr(request, "user_id", "") or "").strip()
-        if _user_id and os.getenv("ENABLE_USER_MEMORY", "false").lower() == "true":
-            asyncio.create_task(_save_preferences_after_trip(_user_id, request, trip_plan))
-
-        task_manager.update_task(
-            task_id,
-            status="processing",
-            stage="graph_building",
-            progress=95,
-            message="正在构建知识图谱...",
-        )
-        graph_data = build_knowledge_graph(trip_plan, language=getattr(request, 'language', 'zh') or 'zh')
-
-        trip_result = TripPlanResponse(
-            success=True,
-            message="旅行计划生成成功",
-            plan_id=task_id,
-            data=trip_plan,
-            graph_data=graph_data,
-        )
-
-        task_manager.update_task(
-            task_id,
-            status="completed",
-            stage="completed",
-            progress=100,
-            message="旅行计划生成成功",
-            result=trip_result,
-        )
+        task_manager.update_task(task_id, status="processing", stage="graph_building", progress=95,
+                                 message="正在构建知识图谱...")
+        await _complete(task_id, request, trip_plan, checkpoint)
 
     except Exception as e:
         if isinstance(e, XHSCookieExpiredError):
@@ -191,6 +219,7 @@ def _validate_draft(plan: TripPlan, saved: TripPlan) -> None:
 
 
 def _plan_response(plan: TripPlan, plan_id: str, revision: int, language: str = "zh") -> TripPlanResponse:
+    ensure_visits(plan, preserve_legacy=True)
     return TripPlanResponse(success=True, message="行程已更新", plan_id=plan_id, data=plan,
         revision=revision, graph_data=build_knowledge_graph(plan, language=language))
 
@@ -205,6 +234,49 @@ async def check_trip_day(plan_id: str, request: TripDayRequest):
     _saved_plan(plan_id, request.expected_revision)
     language = (task.get("request_payload") or {}).get("language", "zh")
     return _plan_response(plan, plan_id, saved.revision, language)
+
+
+@router.post("/plans/{plan_id}/check-impact", response_model=TripPlanResponse, summary="一次复核受影响的日期，不保存")
+async def check_impact(plan_id: str, request: ImpactRequest):
+    task, saved = _saved_plan(plan_id, request.expected_revision)
+    _validate_draft(request.plan, saved.data)
+    if any(i < 0 or i >= len(request.plan.days) for i in request.day_indices):
+        raise HTTPException(422, "受影响日期不存在")
+    draft = request.plan.model_copy(deep=True)
+    reconcile_visits(draft, saved.data)
+    draft.decisions = task_manager.verified_records(plan_id, saved, draft)
+    draft.planning_report = saved.data.planning_report
+    async with DomesticMapClient() as maps:
+        plan = await check_days(draft, sorted(set(request.day_indices)), maps)
+    recalculate_budget(plan)
+    _saved_plan(plan_id, request.expected_revision)
+    return _plan_response(plan, plan_id, saved.revision, (task.get("request_payload") or {}).get("language", "zh"))
+
+
+@router.post("/plans/{plan_id}/repair-preview", response_model=TripPlanResponse, summary="预览时间冲突修复，不保存")
+async def preview_repair(plan_id: str, request: TripDayRequest):
+    task, saved = _saved_plan(plan_id, request.expected_revision)
+    _validate_draft(request.plan, saved.data)
+    if request.day_index >= len(request.plan.days):
+        raise HTTPException(status_code=422, detail="所选日期不存在")
+    state = PlanningState(request.plan.model_copy(deep=True), perf_counter() + 60)
+    reconcile_visits(state.plan, saved.data, preview=True)
+    state.plan.decisions = task_manager.verified_records(plan_id, saved, state.plan)
+    previous_count = len(state.plan.decisions)
+    async with DomesticMapClient() as maps:
+        candidate = await Supervisor().run(state, maps, preview_day=request.day_index)
+    _saved_plan(plan_id, request.expected_revision)
+    if not state.changes:
+        return TripPlanResponse(success=True, plan_id=plan_id, revision=saved.revision,
+                                message="暂未找到经核验且可改善行程的调整，已保留原安排。")
+    for record in candidate.decisions[previous_count:]:
+        record.revision = saved.revision + 1
+        if task.get("plan_id") == plan_id:
+            task_manager.remember_repair(plan_id, saved.revision, record)
+    language = (task.get("request_payload") or {}).get("language", "zh")
+    result = _plan_response(candidate, plan_id, saved.revision, language)
+    result.message = "；".join(state.changes)
+    return result
 
 
 @router.post("/plans/{plan_id}/optimize-route", response_model=TripPlanResponse, summary="预览减少折返后的行程")
@@ -227,12 +299,20 @@ async def save_trip_plan(plan_id: str, request: TripSaveRequest):
     task, saved = _saved_plan(plan_id, request.expected_revision)
     _validate_draft(request.plan, saved.data)
     plan = request.plan.model_copy(deep=True)
+    plan.planning_report = saved.data.planning_report
+    plan.planning_brief = saved.data.planning_brief
+    plan.decisions = task_manager.verified_records(plan_id, saved, plan)
+    reconcile_visits(plan, saved.data)
     # 只查询内容有变化的日期；不信任客户端的“已检查”标志。
     async with DomesticMapClient() as maps:
         maps.route_mode = plan_mode(plan)
         for index, (day, previous) in enumerate(zip(plan.days, saved.data.days)):
-            if day.model_dump() != previous.model_dump():
-                plan.days[index] = await check_day(day, day.city or plan.city, maps)
+            prior = plan.days[index-1] if index else None
+            ignore_ids = {"attractions": {"__all__": {"visit_id"}}}
+            if (day.model_dump(exclude=ignore_ids) != previous.model_dump(exclude=ignore_ids)
+                    or (prior and prior.hotel != saved.data.days[index-1].hotel)):
+                context = {"previous": prior} if prior and (prior.hotel or prior.overnight_zone) else {}
+                plan.days[index] = await check_day(day, day.city or plan.city, maps, **context)
     recalculate_budget(plan)
     _saved_plan(plan_id, request.expected_revision)
     language = (task.get("request_payload") or {}).get("language", "zh")
@@ -251,6 +331,7 @@ async def _run_day_replanning(task_id: str, plan_id: str, request: TripDayReques
         from ...services.day_replanner import replan_day
         task_manager.update_task(task_id, stage="planning", progress=20, message="正在重规划当天未锁定的景点...")
         plan = await replan_day(request.plan, request.day_index, request.instruction)
+        ensure_visits(plan)
         _saved_plan(plan_id, request.expected_revision)
         result = _plan_response(plan, plan_id, request.expected_revision, language)
         task_manager.update_task(task_id, status="completed", stage="completed", progress=100,
@@ -366,6 +447,8 @@ async def get_task_status(task_id: str):
     if task is None:
         raise HTTPException(status_code=404, detail="任务不存在")
 
+    if task["status"] == "waiting":
+        return task_manager.build_event(task_id, task)
     if task["status"] == "completed":
         return {
             "task_id": task_id,

@@ -1,4 +1,20 @@
 import type { TripFormData, TripPlanResponse } from '@/types'
+import { readLocal, writeLocal } from './runtime'
+
+// Remember only opaque comparison IDs across sessions, scoped to the configured backend.
+export function comparisonTasks(origin: string): string[] {
+  try {
+    const ids = JSON.parse(readLocal('tripstar.comparisons.' + origin))
+    return Array.isArray(ids) ? ids.filter(id => typeof id === 'string' && /^[\da-f]{32}$/.test(id)) : []
+  } catch { return [] }
+}
+
+export function trackComparison(origin: string, id: string, keep: boolean) {
+  const ids = comparisonTasks(origin).filter(value => value !== id)
+  if (keep) ids.unshift(id)
+  writeLocal('tripstar.comparisons.' + origin, JSON.stringify(ids))
+  return ids
+}
 
 // A blocked or full WebView cache must not turn a completed task into a second submission.
 function read(key: string) {

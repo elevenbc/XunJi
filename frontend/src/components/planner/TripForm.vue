@@ -30,9 +30,14 @@ const today = dayjs().format('YYYY-MM-DD')
 const start = ref(today)
 const end = computed(() => start.value ? dayjs(start.value).add(total.value - 1, 'day').format('YYYY-MM-DD') : '')
 const transportation = ref(transport[0])
+const mealMinutes = ref(45)
+const restMinutes = ref(15)
+const maxDriving = ref<number | ''>('')
+const maxDay = ref<number | ''>('')
 const accommodation = ref(hotels[0])
 const preferences = ref<string[]>([])
 const extra = ref('')
+const compareRoutes = ref(false)
 
 function addCity() {
   if (total.value >= 30) return
@@ -71,12 +76,17 @@ function togglePreference(item: string) {
 
 function submit() {
   emit('generate', {
+    ...(compareRoutes.value ? { compare_routes: true } : {}),
     scope: regional.value ? 'province' : 'auto',
     route_mode: regional.value ? 'regional_loop' : multi.value ? 'strict_stays' : 'auto',
     city: destinations.value[0].city,
     cities: destinations.value.map(({ city, days }) => ({ city, days })),
     start_date: start.value, end_date: end.value, travel_days: total.value,
     transportation: transportation.value, accommodation: accommodation.value,
+    ...(mealMinutes.value !== 45 || restMinutes.value !== 15 || maxDriving.value || maxDay.value
+      ? { timing: { meal_minutes: mealMinutes.value, rest_minutes: restMinutes.value,
+        max_driving_minutes: transportation.value === '自驾' && maxDriving.value || null,
+        max_day_minutes: maxDay.value || null } } : {}),
     preferences: [...preferences.value], free_text_input: extra.value, language: 'zh',
   })
 }
@@ -153,6 +163,25 @@ function submit() {
         </span>
       </label>
     </div>
+    <details class="rounded-lg border bg-(--canvas) p-3 text-[13px]">
+      <summary class="cursor-pointer font-medium">时间与休息偏好 · 选填</summary>
+      <div class="mt-3 grid grid-cols-2 gap-3">
+        <label>每餐预留（分钟）
+          <input v-model.number="mealMinutes" class="field" type="number" min="0" max="180" required />
+        </label>
+        <label>每日总时长上限（分钟）
+          <input v-model.number="maxDay" class="field" type="number" min="1" max="1440" placeholder="不限制" />
+        </label>
+        <template v-if="transportation === '自驾'">
+          <label>长途休息（分钟）
+            <input v-model.number="restMinutes" class="field" type="number" min="0" max="120" required />
+          </label>
+          <label>每日驾驶上限（分钟）
+            <input v-model.number="maxDriving" class="field" type="number" min="1" max="1440" placeholder="不限制" />
+          </label>
+        </template>
+      </div>
+    </details>
     <fieldset>
       <legend class="label">旅行偏好 <span class="muted ml-1 text-xs font-normal">可多选</span></legend>
       <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -165,6 +194,12 @@ function submit() {
     <label class="block">
       <span class="label">核心备注与补充要求 <span class="muted ml-1 text-xs font-normal">选填 · 优先安排</span></span>
       <textarea v-model.trim="extra" rows="2" class="field resize-y" placeholder="例如，喀纳斯是重点，想深度玩两天。带父母出行，尽量少走路…" />
+    </label>
+    <label class="flex cursor-pointer items-start gap-3 rounded-xl border p-3">
+      <input v-model="compareRoutes" type="checkbox" class="mt-1 size-4 accent-teal-600" />
+      <span><strong>比较两条路线</strong>
+        <span class="muted mt-1 block text-xs">额外尝试一条轻松路线，会增加等待时间和模型用量。有合适的备选时由你确认。</span>
+      </span>
     </label>
     <button class="primary w-full gap-2.5 py-3 text-[15px] font-semibold" :disabled="total > 30"><Sparkles :size="18" />生成可执行行程</button>
   </form>

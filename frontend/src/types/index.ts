@@ -25,6 +25,7 @@ export interface POIInfo {
 }
 
 export interface Attraction {
+  visit_id?: string
   name: string
   address: string
   location: Location
@@ -114,6 +115,18 @@ export interface DayPlan {
   attractions: Attraction[]
   meals: Meal[]
   start_time?: string
+  wait_before?: Record<number, number>
+  timing?: { meal_minutes: number; rest_minutes: number; max_driving_minutes?: number | null; max_day_minutes?: number | null }
+  timeline?: {
+    status: 'PASS' | 'WARN_UNVERIFIED' | 'FAIL_HARD'
+    suggested_departure?: string | null
+    estimated_finish?: string | null
+    inbound_minutes?: number | null
+    outbound_minutes?: number | null
+    travel_minutes?: number | null
+    break_minutes: number
+    total_minutes?: number | null
+  } | null
   warnings?: TripWarning[]
   schedule_checked_at?: string
   schedule_stale?: boolean
@@ -130,7 +143,71 @@ export interface WeatherInfo {
   wind_power: string
 }
 
+export interface DecisionRecord {
+  basis?: unknown[][]
+  id: string
+  kind: 'repair' | 'structure'
+  revision: number
+  visit_ids: string[]
+  day_indices: number[]
+  codes: string[]
+  evidence: string[]
+  summary: string
+  before: string[]
+  after: string[]
+  checked_at: string
+  before_count: number
+  after_count: number
+}
+
+export interface PlanningReport {
+  comparison?: {
+    compared_at: number
+    rule_version: number
+    options: { route_id: RouteId, missing: string[], conflicts: number, unknown: number,
+      unsourced: number, peak_minutes: number | null, distance_km: number }[]
+    recommended: RouteId | null
+    selected: RouteId
+  } | null
+  elapsed_ms: number
+  stage_ms: Record<string, number>
+  llm_calls: number
+  tokens: number
+  graph_hits: number
+  gap_queries: number
+  gap_hits: number
+  candidates: number
+  verified_legs: number
+  review_attempts: number
+  review_accepted: number
+  unverified: number
+  conflicts: number
+  selected_route: string
+  comparison_ms: number
+  comparison_tokens: number
+}
+
+export type RouteId = 'primary' | 'alternative'
+export interface RouteDecision {
+  recommended: RouteId | null
+  options: {
+    route_id: RouteId
+    title: string
+    days: { city: string, zone: string, overnight: string, stops: string[], day_type: string }[]
+    missing: string[]
+    conflicts: number
+    unknown: number
+    peak_minutes: number | null
+    distance_km: number
+    stops: number
+    sourced: number
+    budget: number | null
+  }[]
+}
+
 export interface TripPlan {
+  decisions?: DecisionRecord[]
+  planning_report?: PlanningReport | null
   scope?: string
   route_mode?: string
   planning_brief?: (Record<string, unknown> & { tradeoffs?: string[] }) | null
@@ -147,6 +224,8 @@ export interface TripPlan {
 }
 
 export interface TripFormData {
+  compare_routes?: boolean
+  timing?: DayPlan['timing']
   scope?: 'auto' | 'city' | 'province' | 'region'
   route_mode?: 'auto' | 'strict_stays' | 'regional_loop'
   city: string
@@ -163,6 +242,7 @@ export interface TripFormData {
 }
 
 export interface TripPlanResponse {
+  choice?: RouteDecision
   success: boolean
   message: string
   plan_id?: string
@@ -182,7 +262,7 @@ export interface TripHistoryItem {
   overall_suggestions?: string
 }
 
-export type TripTaskStatus = 'processing' | 'completed' | 'failed'
+export type TripTaskStatus = 'processing' | 'waiting' | 'completed' | 'failed'
 
 export type TripTaskStage =
   | 'submitted'
@@ -196,11 +276,15 @@ export type TripTaskStage =
   | 'planning'
   | 'plan_repair'
   | 'feasibility_check'
+  | 'route_alternative'
+  | 'route_compare'
+  | 'route_choice'
   | 'graph_building'
   | 'completed'
   | 'failed'
 
 export interface TripTaskEvent {
+  choice?: RouteDecision
   task_id: string
   plan_id: string
   status: TripTaskStatus
@@ -237,6 +321,9 @@ export interface RuntimeSettings {
 // ============ 知识图谱类型 ============
 
 export interface GraphNode {
+  visit_id?: string
+  warning_kind?: 'conflict' | 'unknown' | 'notice'
+  code?: string
   node_type?: string
   day_index?: number
   attraction_index?: number | null

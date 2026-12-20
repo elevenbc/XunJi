@@ -23,6 +23,8 @@ SYSTEM_PROMPT = """你是一个专业且贴心的私人旅行管家「寻迹 AI 
 
 
 def chat_messages(system: str, plan: dict, history: list[dict] | None, message: str) -> list[dict]:
+    # Historical evidence includes earlier arrangements. Keep chat grounded in the current draft.
+    plan = {key: value for key, value in plan.items() if key not in {"decisions", "planning_report"}}
     return [
         {"role": "system", "content": system},
         {"role": "user", "content": "【当前旅行计划】\n" + json.dumps(plan, ensure_ascii=False)},

@@ -1,6 +1,7 @@
 """Trip task lifecycle, durable updates and in-process progress subscriptions."""
 
 import asyncio
+from hashlib import sha256
 from collections.abc import AsyncIterator
 from datetime import datetime
 from pathlib import Path
@@ -22,6 +23,25 @@ class TripTaskManager:
         self._repository = repository
         self._tasks: dict[str, dict] = {}
         self._subscribers: dict[str, set[asyncio.Queue]] = {}
+
+    @staticmethod
+    def _digest(record):
+        return sha256(record.model_dump_json().encode("utf-8")).hexdigest()
+
+    def remember_repair(self, plan_id, revision, record):
+        self.repository.remember_repair(plan_id, revision, self._digest(record))
+
+    def verified_records(self, plan_id, saved, draft):
+        records = list(saved.data.decisions)
+        seen = {item.id for item in records}
+        pending = [item for item in draft.decisions if item.id not in seen]
+        if pending:
+            proofs = self.repository.repair_proofs(plan_id, saved.revision)
+            for item in pending:
+                if item.id not in seen and self._digest(item) in proofs:
+                    records.append(item.model_copy(deep=True))
+                    seen.add(item.id)
+        return records
 
     @property
     def repository(self) -> TripRepository:
@@ -62,7 +82,7 @@ class TripTaskManager:
         return task
 
     def get_task(self, task_id: str) -> dict | None:
-        if task_id not in self._tasks:
+        if task_id not in self._tasks or self._tasks[task_id]["status"] == "waiting":
             task = self.repository.get_task(task_id)
             if task is None:
                 return None
@@ -80,10 +100,10 @@ class TripTaskManager:
         return task
 
     def _persist(self, task: dict, *, strict: bool = False, revision_summary: str | None = None,
-                 expected_revision: int | None = None) -> None:
+                 expected_revision: int | None = None, expected_status: str | None = None) -> None:
         try:
             self.repository.upsert_task(task, revision_summary=revision_summary,
-                                        expected_revision=expected_revision)
+                                        expected_revision=expected_revision, expected_status=expected_status)
         except RevisionConflict:
             self._tasks.pop(task["task_id"], None)
             raise
@@ -100,8 +120,11 @@ class TripTaskManager:
             queue.put_nowait(event)
 
     def update_task(self, task_id: str, *, status=None, stage=None, progress=None,
-                    message=None, result=None, error=None, strict=False, change_summary="") -> dict | None:
+                    message=None, result=None, error=None, strict=False, change_summary="",
+                    expected_status=None) -> dict | None:
         previous = self.get_task(task_id)
+        if expected_status is not None and (not previous or previous["status"] != expected_status):
+            raise RevisionConflict()
         if previous is None:
             return None
         task = previous.copy()
@@ -113,7 +136,8 @@ class TripTaskManager:
             previous["status"] != "completed" and task["status"] == "completed"
             and not task["is_preview"] and (task["result"] or {}).get("data") is not None
         )
-        self._persist(task, strict=strict, revision_summary=change_summary if completed else None)
+        self._persist(task, strict=strict, revision_summary=change_summary if completed else None,
+                      expected_status=expected_status)
         self._publish(task)
         return task
 
@@ -157,7 +181,7 @@ class TripTaskManager:
         if task["status"] == "failed" and task.get("request_payload") is not None:
             event["request_payload"] = task["request_payload"]
         if include_result and task.get("result") is not None:
-            event["result"] = _serialize(task["result"])
+            event["choice" if task["status"] == "waiting" else "result"] = _serialize(task["result"])
         return event
 
     async def events(self, task_id: str) -> AsyncIterator[dict]:
@@ -167,7 +191,7 @@ class TripTaskManager:
             event = self.build_event(task_id, self.get_task(task_id))
             while True:
                 yield event
-                if event["status"] in ("completed", "failed"):
+                if event["status"] in ("completed", "failed", "waiting"):
                     return
                 event = await queue.get()
         finally:

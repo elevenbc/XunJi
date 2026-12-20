@@ -1,21 +1,19 @@
-"""国内景点信息核验与只提示的时间检查，独立于 LLM。"""
+"""国内景点、接驳、营业时间和日程核验。"""
 import asyncio
 import math
 import re
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime
 from difflib import SequenceMatcher
 from typing import Optional
 
 import httpx
 
-from ..models.schemas import Attraction, Budget, DayPlan, Location, OpeningHoursInfo, SourceReference, TripPlan, TripWarning
+from ..models.schemas import Attraction, Budget, DayPlan, Location, OpeningHoursInfo, SourceReference, TripPlan
 from ..planner.candidates import is_attraction_poi, normalize_poi_name
 from ..planner.geo_verify import plan_mode, verify_day_locations
 from .amap_service import AmapService
 from .geo import haversine_meters, is_domestic
-from .opening_hours import opening_warning, opening_windows
-
-CHINA_TZ = timezone(timedelta(hours=8))
+from .timeline import CHINA_TZ, build_timeline
 
 
 def china_now() -> str:
@@ -75,6 +73,23 @@ class DomesticMapClient:
         self.limit = asyncio.Semaphore(5)
         self.poi_cache: dict[tuple, Optional[dict]] = {}
         self.route_cache: dict[tuple, Optional[int]] = {}
+        self.anchors: dict[tuple, Location | None] = {}
+        self.hotel_cache: dict[tuple, Location | None] = {}
+
+    def retry_missing(self, days):
+        """Keep successful responses in this request's caches. Retry each gap once."""
+        names = {(d.city, a.name_zh or a.name) for d in days for w in d.warnings
+                 if w.code == "hours_unknown" and w.attraction_index is not None
+                 for a in [d.attractions[w.attraction_index]]}
+        for cache in (self.route_cache, self.anchors, self.poi_cache, self.hotel_cache):
+            for key, value in list(cache.items()):
+                if value is None or (cache is self.poi_cache and key[:2] in names):
+                    del cache[key]
+
+    async def anchor(self, name, city):
+        if (name, city) not in self.anchors:
+            self.anchors[name, city] = await self.amap.ageocode(name, city)
+        return self.anchors[name, city]
 
     async def __aenter__(self):
         return self
@@ -97,9 +112,16 @@ class DomesticMapClient:
                 result = await self._get("v5/place/text", {**params, "city_limit": "false"})
                 match = match_poi(attraction, result.get("pois") or [], allow_distant_exact=not attraction.poi_id)
             self.poi_cache[cache_key] = match
+            if match and match.get("id"):
+                self.poi_cache[city, cache_key[1], match["id"], *cache_key[3:]] = match
         return self.poi_cache[cache_key]
 
     async def lookup_hotel(self, name: str, city: str) -> Optional[Location]:
+        if (name, city) not in self.hotel_cache:
+            self.hotel_cache[name, city] = await self._find_hotel(name, city)
+        return self.hotel_cache[name, city]
+
+    async def _find_hotel(self, name, city):
         result = await self._get("v5/place/text", {
             "keywords": name, "region": city, "city_limit": "true", "page_size": 3,
         })
@@ -143,11 +165,6 @@ class DomesticMapClient:
         return self.route_cache[cache_key]
 
 
-def _clock(minutes: int) -> str:
-    days, minute = divmod(minutes, 1440)
-    return f"{'次日 ' if days == 1 else f'+{days}天 ' if days else ''}{minute // 60:02d}:{minute % 60:02d}"
-
-
 async def _fill_hotel_location(day: DayPlan, city: str, maps: DomesticMapClient) -> None:
     hotel = day.hotel
     if not hotel or not hotel.name.strip():
@@ -157,41 +174,47 @@ async def _fill_hotel_location(day: DayPlan, city: str, maps: DomesticMapClient)
     try:
         location = await maps.lookup_hotel(hotel.name.strip(), city)
     except Exception:
-        # 酒店坐标仅用于展示，查询失败不影响时间检查。
+        # 未知接驳由时间轴明确标注，不使用模型估算兜底。
         return
     if location is not None:
         hotel.location = location
 
 
-async def check_day(day: DayPlan, city: str, maps: DomesticMapClient) -> DayPlan:
-    """先纠偏，再查询营业时间与路程，保留原景点顺序。"""
+def _coordinates(point):
+    if point and is_domestic(point.longitude, point.latitude):
+        return f"{point.longitude},{point.latitude}"
+
+
+async def _endpoint(hotel, name, city, maps):
+    if hotel and _coordinates(hotel.location):
+        return _coordinates(hotel.location)
+    if name and hasattr(maps, "anchor"):
+        try:
+            return _coordinates(await maps.anchor(name, city))
+        except Exception:
+            return None
+
+
+async def check_day(day: DayPlan, city: str, maps: DomesticMapClient, *,
+                    previous: DayPlan | None = None, verify_geo: bool = True) -> DayPlan:
+    """保留首站抵达时刻。前一晚酒店、当晚酒店和显式枢纽用作接驳端点。"""
     checked = day.model_copy(deep=True)
     checked.warnings = [w for w in checked.warnings if w.code == "location_outlier"]
-    await verify_day_locations(checked, getattr(maps, "amap", maps),
-                               route_mode=getattr(maps, "route_mode", None), fallback_city=city)
+    if verify_geo:
+        await verify_day_locations(checked, getattr(maps, "amap", maps),
+                                   route_mode=getattr(maps, "route_mode", None), fallback_city=city)
     flagged = {w.attraction_index for w in checked.warnings}
     checked.schedule_checked_at = china_now()
     checked.schedule_stale = False
-    visit_date = date.fromisoformat(checked.date)
     pois, _ = await asyncio.gather(
         asyncio.gather(*(maps.lookup(a, city) if i not in flagged else asyncio.sleep(0, result=None)
                          for i, a in enumerate(checked.attractions)), return_exceptions=True),
         _fill_hotel_location(checked, city, maps),
     )
-    if not checked.attractions:
-        return checked
-    # A national fallback may return a unique namesake far away. Never attach
-    # its ID, hours or travel legs to a different position on the draft map.
     pois = [match_poi(stop, [poi]) if isinstance(poi, dict) else None
             for stop, poi in zip(checked.attractions, pois)]
-    routes = await asyncio.gather(*(
-        maps.travel(pois[i - 1]["location"], pois[i]["location"], city, checked.transportation)
-        if pois[i - 1] and pois[i] else asyncio.sleep(0, result=None)
-        for i in range(1, len(pois))
-    ))
-    cursor: Optional[int] = int(checked.start_time[:2]) * 60 + int(checked.start_time[3:])
-    for index, (attraction, poi) in enumerate(zip(checked.attractions, pois)):
-        hours = OpeningHoursInfo(fetched_at=checked.schedule_checked_at)
+    for attraction, poi in zip(checked.attractions, pois):
+        hours = attraction.opening_hours = OpeningHoursInfo(fetched_at=checked.schedule_checked_at)
         if poi:
             business = poi.get("business") if isinstance(poi.get("business"), dict) else {}
             hours.weekly_text = _text(business.get("opentime_week"))
@@ -204,59 +227,65 @@ async def check_day(day: DayPlan, city: str, maps: DomesticMapClient) -> DayPlan
                     kind="amap", title=f"高德地图 · {poi['name']}",
                     url=f"https://www.amap.com/detail/{attraction.poi_id}", fetched_at=checked.schedule_checked_at,
                 ))
-        attraction.opening_hours = hours
-        attraction.travel_minutes = routes[index - 1] if index else None
-        attraction.travel_source = "amap" if attraction.travel_minutes is not None else "unknown"
-        if index:
-            if attraction.travel_minutes is None:
-                cursor = None
-                checked.warnings.append(TripWarning(
-                    code="travel_unknown", attraction_index=index, severity="info",
-                    message=f"前往{attraction.name}的交通耗时待核实，此处及后续到达时间暂不估算。",
-                ))
-            elif cursor is not None:
-                cursor += attraction.travel_minutes
-            if attraction.travel_minutes is not None and attraction.travel_minutes > 90:
-                checked.warnings.append(TripWarning(code="long_transfer", attraction_index=index,
-                    message=f"前往{attraction.name}的地图交通估时约 {attraction.travel_minutes} 分钟，路程较长。"))
-        duration = max(1, min(int(attraction.visit_duration), 1440))
-        attraction.estimated_arrival = _clock(cursor) if cursor is not None else None
-        departure = cursor + duration if cursor is not None else None
-        attraction.estimated_departure = _clock(departure) if departure is not None else None
-        windows = opening_windows(hours.weekly_text, hours.today_text, visit_date,
-            datetime.fromisoformat(hours.fetched_at).astimezone(CHINA_TZ).date())
-        if cursor is not None and departure is not None:
-            code, detail = opening_warning(windows, cursor, departure)
-        elif windows == []:
-            code, detail = "closed_day", "按查询到的开放时间，当天可能闭馆，请核实或调整日期。"
-        elif windows is None:
-            code, detail = "hours_unknown", "开放时间待核实，请以景区官方公告及预约页面为准。"
-        else:
-            code, detail = "arrival_unknown", "已查询开放时间，但到达时间未知，暂无法检查入场时段。"
-        if code:
-            checked.warnings.append(TripWarning(code=code, attraction_index=index,
-                severity="info" if code.endswith("unknown") else "warning", message=f"{attraction.name}：{detail}"))
-        cursor = departure
-    total_minutes = sum(max(0, a.visit_duration) for a in checked.attractions) + sum(r or 0 for r in routes)
-    if total_minutes > 600 or (cursor is not None and cursor > 21 * 60):
-        checked.warnings.append(TripWarning(code="busy_day", message="当天游览和交通时间较长，建议预留休息时间或减少景点。"))
-    checked.warnings.append(TripWarning(code="estimate_notice", severity="info",
-        message="时间从首个景点到达时刻开始估算，未计入用餐、排队及休息；开放时间仅供参考，停止入场时间与节假日变更请以官方公告为准。"))
+
+    start_hotel = previous.hotel if previous else None
+    end_hotel = checked.hotel
+    if start_hotel and day.start_anchor and day.start_anchor not in (previous.overnight_zone, start_hotel.name):
+        start_hotel = None
+    if end_hotel and day.end_anchor and day.end_anchor not in (day.overnight_zone, end_hotel.name):
+        end_hotel = None
+    start_name = day.start_anchor or (previous.overnight_zone if previous else "")
+    end_name = day.end_anchor or day.overnight_zone
+    origin, destination = await asyncio.gather(
+        _endpoint(start_hotel, start_name, previous.city if previous else city, maps),
+        _endpoint(end_hotel, end_name, city, maps),
+    )
+
+    async def leg(a, b):
+        if not a or not b:
+            return None
+        try:
+            return await maps.travel(a, b, city, day.transportation)
+        except Exception:
+            return None
+
+    if pois:
+        points = [p["location"] if p else None for p in pois]
+        first, last, *legs = await asyncio.gather(
+            leg(origin, points[0]) if start_hotel or start_name or day.is_transfer_day else asyncio.sleep(0, result=0),
+            leg(points[-1], destination) if end_hotel or end_name else asyncio.sleep(0, result=0),
+            *(leg(a, b) for a, b in zip(points, points[1:])),
+        )
+    else:
+        # 转场日只计算一次完整路段，绝不再叠加骨架估算。
+        first = await leg(origin, destination) if day.is_transfer_day or start_name or end_name else 0
+        last, legs = 0, []
+    build_timeline(checked, legs, first, last)
     return checked
 
 
-async def check_plan(plan: TripPlan, day_index: Optional[int] = None) -> TripPlan:
+async def check_days(plan: TripPlan, indices, maps, *, verify_geo=True) -> TripPlan:
+    """Use one request's caches across verification and speculative edits."""
     result = plan.model_copy(deep=True)
-    async with DomesticMapClient() as maps:
-        maps.route_mode = plan_mode(plan)
-        indices = [day_index] if day_index is not None else list(range(len(result.days)))
-        # 小批量处理，避免长行程一次发出大量请求。
-        for offset in range(0, len(indices), 3):
-            batch = indices[offset:offset + 3]
-            days = await asyncio.gather(*(check_day(result.days[i], result.days[i].city or result.city, maps) for i in batch))
-            for index, day in zip(batch, days):
-                result.days[index] = day
+    maps.route_mode = plan_mode(plan)
+    indices = sorted(set(indices))
+    # A newly located overnight stay is also the following day's departure point.
+    for i in indices:
+        day = result.days[i]
+        if i + 1 in indices and day.hotel and not day.hotel.location:
+            await _fill_hotel_location(day, day.city or plan.city, maps)
+    for offset in range(0, len(indices), 3):
+        batch = indices[offset:offset + 3]
+        days = await asyncio.gather(*(check_day(result.days[i], result.days[i].city or result.city, maps,
+            previous=result.days[i-1] if i else None, verify_geo=verify_geo) for i in batch))
+        for index, day in zip(batch, days):
+            result.days[index] = day
     return result
+
+
+async def check_plan(plan: TripPlan, day_index: Optional[int] = None) -> TripPlan:
+    async with DomesticMapClient() as maps:
+        return await check_days(plan, [day_index] if day_index is not None else range(len(plan.days)), maps)
 
 
 def recalculate_budget(plan: TripPlan) -> None:

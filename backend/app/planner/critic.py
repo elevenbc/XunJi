@@ -103,16 +103,19 @@ def quick_repair(plan, brief, registry):
         if _needs_stay(day, i, len(plan.days)):
             day.accommodation = f"建议住在{day.overnight_zone or day.city or day.zone}，预订前核实交通。"
         kept = []
-        for stop in day.attractions:
-            if stop.locked or not _junk(stop, registry):
+        for slot, stop in enumerate(day.attractions):
+            if (stop.locked or not _junk(stop, registry)
+                    or any(goal in stop.name or goal in stop.name_zh for goal in brief.priority_spots)):
                 kept.append(stop)
                 continue
-            replacement = next((c for c in registry.by_id.values() if c.role == "attraction" and c.location
+            replacement = next((c for c in registry.by_id.values() if c.role == "attraction" and c.location and c.sources
                                 and _key(c) not in used and not _excluded(c.name, brief)
                                 and in_area(c, day.zone or day.city, day.city)), None)
             if replacement:
                 kept.append(candidate_stop(replacement))
                 used.add(_key(replacement))
+            elif any(a.locked for a in day.attractions[slot+1:]):
+                kept.append(stop)
         day.attractions = kept
 
 
@@ -170,13 +173,20 @@ def apply_patches(plan: TripPlan, payload, request, brief, skeleton, registry) -
                 return plan
             continue
         new = registry.by_id.get(patch.new_candidate_id)
-        if (not new or new.role != "attraction" or not new.location or _excluded(new.name, brief)
+        if (not new or new.role != "attraction" or not new.location or not new.sources or _excluded(new.name, brief)
                 or (new.zones and not in_area(new, day.zone or day.city, day.city))
                 or any(_key(a) == _key(new) for d in trial.days for a in d.attractions)):
             return plan
         if patch.reason_code == "UNADDRESSED_FOCUS" and not any(new.candidate_id in v.candidate_ids for v in reasons):
             return plan
         stops.insert(index, candidate_stop(new))
+    # An explanation in the prose must never count as preserving an actual must-see stop.
+    def covered(value):
+        return {goal for goal in brief.priority_spots for day in value.days for a in day.attractions
+                if goal in a.name or goal in a.name_zh}
+
+    if covered(plan) - covered(trial):
+        return plan
     after = errors(trial)
     if len(after) >= len(before) or any(v not in before for v in after):
         return plan

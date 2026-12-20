@@ -25,13 +25,39 @@ flowchart TD
   DR --> ASM["⑥ 确定性组装 TripPlan + 业务检查 / 条件局部 Critic"]
   ASM --> GEO["⑦ geo_verify 空间定位异常检测与自动纠偏"]
   GEO --> OPT["⑧ 受约束路线优化 (城市跨日聚类 / 自驾环线锁锚点)"]
-  OPT --> DB["FastAPI / SQLite WAL 行程与修订版本"]
+  OPT --> VERIFY["⑨ 真实接驳、营业时间与每日负荷核验"]
+  VERIFY --> REVIEW["⑩ Supervisor 有限补查、局部修复与复核"]
+  REVIEW -->|默认单路线| DB["FastAPI / SQLite WAL 行程与修订版本"]
+  REVIEW -->|开启比较| ALT["LangGraph 复用证据，生成并核验备选"]
+  ALT -->|没有合适备选| DB
+  ALT -->|两条可选| PAUSE["保存检查点，等待选择"]
+  PAUSE -->|确认后写入一份| DB
   DB <--> UI["Vue 3 / Pinia / Tailwind CSS v4 分栏工作台"]
   UI <--> EDIT["手动加点 / 纠偏定位 / 换酒店 / 改餐饮 / Undo-Redo"]
   UI --> COP["Copilot 受控动作 → Diff 预览 → 确认应用"]
 ```
 
 规划编排由 [pipeline.py](backend/app/planner/pipeline.py)、[intent.py](backend/app/planner/intent.py)、[skeleton.py](backend/app/planner/skeleton.py)、[grounded.py](backend/app/planner/grounded.py)、[assembler.py](backend/app/planner/assembler.py)、[critic.py](backend/app/planner/critic.py) 与 [geo_verify.py](backend/app/planner/geo_verify.py) 协作完成；[route_optimizer.py](backend/app/planner/route_optimizer.py) 区分城市聚类与自驾环线保护，[trip.py](backend/app/api/routes/trip.py) 与 [domestic_trip_service.py](backend/app/services/domestic_trip_service.py) 提供可行性与单日检查。前端使用 Vue 3、Pinia、Tailwind CSS v4、高德 JS API 2.0、ECharts 和 Lucide。更多设计取舍见 [项目架构与面试手册](寻迹_XunJi_项目架构与面试手册.md)。
+
+### 规划核验与修复
+
+在「行程设置 → 时间与休息偏好」中可设每餐预留、每日总时长及自驾休息和驾驶上限。首站抵达时间与建议出发时间分开显示。信息不足会保留待核实提示。主控按需调度 Research、Route、Schedule 和 Critic，核验后尝试局部调序或换日，最多两轮。涉及锁定景点或首站时间的调整可以在工作台点击「查看修复建议」，确认后应用到草稿，支持撤销。详见[架构与验收说明](docs/planning-architecture.md)。
+
+### 路线比较与恢复
+
+首页勾选「比较两条路线」，系统会共用攻略、天气和地图查询缓存，再尝试一条降低单日负荷的路线。比较会增加模型调用和等待时间，默认关闭。生成时可以查看各专家的进度，完成后在时间轴展开「生成记录」查看分阶段耗时、补查和修复次数。
+
+两条路线均可供选择时，可比较每天的景点、过夜地、最忙一天的时长、估算费用和风险，再确认一条存入最近行程。点击「稍后再选」后，可用同一浏览器的「待继续的路线比较」恢复。没有合适的备选时自动保留综合安排。服务重启后可恢复已进入等待选择的任务，生成中的任务仍按原策略处理。
+
+升级时重新安装 `backend/requirements.txt` 中的依赖。部署时请持久化整个 `backend/data` 目录。自定义 `APP_DB_PATH` 时，检查点数据库与主库同目录，默认文件名为 `app.routes.db`。
+
+### 行程依据与修改影响
+
+- 展开景点的「推荐依据与出处」，查看行程重点匹配、地点资料、已记录的调整和当前核验结果。可直接定位地图，或重新核对当天的开放时间与交通。
+- 图谱和时间轴分别统计确认冲突、待核实项以及建议与说明。普通估算说明不会增加冲突数。
+- 调整景点、时间或住宿后，时间轴顶部会显示已保存版本与草稿的差异。更换酒店时会同时检查当晚与次日接驳。点击「复核受影响日期」批量复核，结果可撤销，点击「保存修改」才会写入新版本。
+- 「行程语义图谱」默认按日期显示全程总览。点击日期、景点或依据卡里的「查看关系」，可追踪相邻路段、跨日接驳和已执行的调整。原有力导向图保留在「完整图谱」。
+- 「路线比较与决策回顾」可查生成时的两条路线、六项指标及最终选择，支持按版本只读回看，不影响当前编辑。需要把旧版本放入草稿时，仍使用工具栏的「历史版本」。详见[行程解释与影响预览](docs/itinerary-explanations.md)。
 
 ## 快速开始
 
@@ -101,11 +127,11 @@ docker compose ps
 
 ## 质量与复现
 
-**254 项自动化测试**覆盖后端 **204 项 unittest**（含省域意图拆解、两段式骨架、候选注册表、Critic 事务补丁、空间纠偏与高德 QPS 重试）和前端 **50 项 Vitest**（含三态表单、手动加点/纠偏/换酒店/改餐饮及地图图谱联动）。下表单列离线评测，不重复计入测试总数。
+**324 项自动化测试**覆盖后端 **252 项 unittest**（含时间轴、跨会话恢复、并发确认、决策记录与批量复核）和前端 **72 项 Vitest**（含路线比较、只读历史、局部关系、跨日影响、过期响应保护和地图图谱联动）。[图谱浏览器对照与长行程测试](docs/itinerary-explanations.md#p12-浏览器对照与长行程测试)和下表离线评测单列，不重复计入测试总数。
 
 ### 15 场景离线评测基准表
 
-本次运行 **15/15 通过**，平均每场景 **94.4 ms**。评测使用固定模型响应、模拟地图与隔离知识库，耗时随机器变化，不代表在线模型延迟。
+**15/15 场景通过**。评测使用固定模型响应、模拟地图与隔离知识库，耗时随机器变化，不代表在线模型延迟。表中距离比较保留原路线优化阶段的统计口径。北京周一闭馆另查自动换日效果，苏州分段开放另查提前抵达的预览与原时间保护。
 
 | 指标 | 结果 | 判定范围 |
 | --- | ---: | --- |
@@ -147,6 +173,7 @@ Push-Location backend
 .\.venv\Scripts\python.exe -X utf8 -m unittest discover -s tests -v
 .\.venv\Scripts\python.exe -X utf8 -m evals.runner
 # 如需逐场景的检查项和耗时，可追加 --json
+.\.venv\Scripts\python.exe -X utf8 -m evals.performance --runs 10
 Pop-Location
 
 Push-Location frontend

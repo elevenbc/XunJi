@@ -10,6 +10,7 @@ import { cacheTrip, cachedTrip } from '@/platform/tripSession'
 import { formatTripAsMarkdown } from '@/utils/exportMarkdown'
 import { extractFocusTerms, matchesFocusTerms, parseTravelSuggestions, resolveDayEndpoints } from '@/utils/tripDetails'
 import { editDay } from '@/components/workbench/dayEdits'
+import { localLegs, overviewRows } from '@/components/workbench/graphProjection'
 import type { CopilotResponse, TripPlanResponse } from '@/types'
 
 const chart = vi.hoisted(() => ({
@@ -140,7 +141,310 @@ function mockRoutes() {
   return { lines, pins, setFitView, panTo, popup, windows }
 }
 
+describe('itinerary projections and review', () => {
+  it('bounds a 30-day overview and neighborhood without mutating repeated POIs', () => {
+    const plan = fixture().data!
+    const day = plan.days[0]
+    plan.planning_brief = { priority_spots: ['重点'] }
+    plan.days = Array.from({ length: 30 }, (_, i) => ({
+      ...day, day_index: i, overnight_zone: '住宿区',
+      attractions: Array.from({ length: 20 }, (_, j) => ({
+        ...day.attractions[0], name: j === 10 ? '重点景区' : '同名', visit_id: i + '-' + j,
+      })),
+    }))
+    const original = JSON.stringify(plan)
+    const rows = overviewRows(plan)
+    expect(rows).toHaveLength(30)
+    expect(overviewRows(plan, '4:13')[4].stops.map(s => s.j)).toEqual([0, 13, 19])
+    expect(rows.every(r => r.stops.map(s => s.j).join() === '0,10,19')).toBe(true)
+    expect(localLegs(plan, 17, 10).map(l => [l.start, l.end])).toEqual([[9, 10], [10, 11]])
+    expect(localLegs(plan, 17, null)).toHaveLength(4)
+    expect(JSON.stringify(plan)).toBe(original)
+  })
+
+  it('does not connect the hotel to an independent station or reuse stale durations', () => {
+    const plan = fixture().data!
+    const [a, b] = plan.days
+    a.hotel = hotel('当晚酒店', 116)
+    a.timeline = { status: 'PASS', break_minutes: 0, outbound_minutes: 35 }
+    b.start_anchor = '西安北站'
+    b.timeline = { status: 'PASS', break_minutes: 0, inbound_minutes: 18 }
+    const legs = localLegs(plan, 0, 1)
+    expect(legs.map(l => l.minutes)).toEqual([20, 35, 18])
+    expect(legs[2]).toMatchObject({ day: 1, from: '西安北站', to: '西安城墙', label: '出发接驳 · 独立起点' })
+    a.schedule_stale = b.schedule_stale = true
+    expect(localLegs(plan, 0, 1).every(l => l.minutes === null)).toBe(true)
+  })
+
+  it('shows each transfer-only leg once, including an unknown journey and a verified zero', () => {
+    const plan = fixture().data!
+    plan.days.forEach((d, i) => {
+      d.is_transfer_day = true
+      d.attractions = []
+      d.start_anchor = '站' + i
+      d.end_anchor = '站' + (i + 1)
+      d.timeline = { status: 'WARN_UNVERIFIED', break_minutes: 0, inbound_minutes: i ? 0 : null, outbound_minutes: 0 }
+    })
+    expect(localLegs(plan, 0, null).map(l => [l.from, l.to, l.minutes]))
+      .toEqual([['站0', '站1', null], ['站1', '站2', 0]])
+    expect(localLegs(plan, 1, null)).toHaveLength(2)
+    expect(localLegs(plan, 1, 0)).toEqual([])
+  })
+
+  it('opens evidence on demand, scopes warnings and follows the next stop without a chart', async () => {
+    const data = fixture()
+    const d = data.data!.days[0]
+    d.warnings = [{ code: 'hours_unknown', severity: 'info', message: '开放时间待查', attraction_index: 1 }]
+    d.attractions[0].sources = [{ kind: 'note', title: '仅第一站', url: '', fetched_at: '' }]
+    const { root, trip } = await setup(true, '', data)
+    await root.button('查看关系').click()
+    const graph = root.find('section', e => e.props['aria-label'] === '局部关系图')
+    expect(graph.content).toContain('仅第一站')
+    expect(graph.content).not.toContain('开放时间待查')
+    await graph.button('景山').click()
+    expect(trip.selectedAttractionKey).toBe('0:1')
+    expect(graph.content).not.toContain('仅第一站')
+    expect(graph.content).toContain('开放时间待查')
+    await graph.button('返回时间轴').click()
+    await root.button('全程总览').click()
+    await root.button('西安城墙').click()
+    expect(trip.selectedAttractionKey).toBe('1:0')
+    expect(chart.setOption).not.toHaveBeenCalled()
+    expect(trip.canUndo).toBe(false)
+  })
+
+  it('rechecks a hotel boundary as a single undoable draft and retains the stable visit', async () => {
+    const data = fixture()
+    data.data!.days[0].hotel = hotel('前夜酒店', 116)
+    data.data!.days[0].attractions[1].visit_id = 'park'
+    const check = vi.spyOn(api, 'checkTripImpact').mockResolvedValue(data)
+    const { root, trip } = await setup(true, '', data)
+    await root.find('article', e => e.content.includes('景山')).button('查看关系').click()
+    await root.button('复核第 1、2 天').click()
+    expect(check).toHaveBeenCalledWith('p', expect.anything(), [0, 1], 3)
+    expect(trip.selectedAttractionKey).toBe('0:1')
+    expect(trip.undoStack).toHaveLength(1)
+    expect(root.content).toContain('复核完成')
+  })
+
+  function historical() {
+    const data = fixture()
+    data.revision = 1
+    const plan = data.data!
+    plan.days[1].attractions[0].visit_id = 'wall'
+    plan.days[1].attractions[0].sources = [{ kind: 'note', title: '仅旧版的资料', url: '', fetched_at: '' }]
+    plan.decisions = [{
+      id: 'r', kind: 'repair', summary: '交换两日景点', revision: 1, evidence: ['周一闭馆'],
+      codes: ['closed_day'], visit_ids: ['wall'], day_indices: [0, 1], checked_at: '',
+      before: ['原计划', '旧安排'], after: ['新计划', '新安排'], before_count: 1, after_count: 0,
+    }]
+    return data
+  }
+
+  async function choose(root: TestElement, value: number) {
+    const select = root.find('select', e => e.props['aria-label'] === '选择回顾范围')
+    const change = select.props.onChange as (e: object) => void
+    change({ target: { value } })
+    await nextTick()
+    await nextTick()
+  }
+
+  it('reads a historical visit in isolation without touching current selection, draft or undo', async () => {
+    vi.spyOn(api, 'getPlanRevision').mockResolvedValue(historical())
+    const { root, trip } = await setup()
+    editDay(trip, { type: 'duration', index: 0, value: 95 })
+    const draft = trip.draftPlan
+    await root.button('路线比较与决策回顾').click()
+    expect(root.content).toContain('此行程没有保留路线比较记录')
+    await choose(root, 1)
+    expect(root.content).toContain('只读版本 1')
+    expect(root.content).toContain('调整前 原计划')
+    expect(root.content).not.toContain('原景点已替换')
+    await root.button('第 2 天 · 第 1 站 · 西安城墙').click()
+    expect(root.content).toContain('仅旧版的资料')
+    await choose(root, 0)
+    expect(root.content).not.toContain('仅旧版的资料')
+    expect(trip.draftPlan).toBe(draft)
+    expect(trip.selectedDayIndex).toBe(0)
+    expect(trip.revision).toBe(3)
+    expect(trip.undoStack).toHaveLength(1)
+  })
+
+  it('ignores late history responses, rejects wrong revisions and supports retry', async () => {
+    let finish!: (data: TripPlanResponse) => void
+    const get = vi.spyOn(api, 'getPlanRevision')
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      .mockResolvedValueOnce(fixture()).mockResolvedValueOnce(historical())
+    const { root } = await setup()
+    await root.button('路线比较与决策回顾').click()
+    await choose(root, 1)
+    await choose(root, 0)
+    expect(get.mock.calls[0][2]?.aborted).toBe(true)
+    finish(historical())
+    await nextTick()
+    expect(root.content).not.toContain('交换两日景点')
+    await choose(root, 1)
+    expect(root.content).toContain('版本信息不匹配')
+    await root.button('重新读取').click()
+    await nextTick()
+    expect(root.content).toContain('交换两日景点')
+  })
+
+  it('locates an accepted change by visit identity after a reorder', async () => {
+    const data = historical()
+    data.data!.days[1].attractions.push({ ...data.data!.days[1].attractions[0], visit_id: 'other' })
+    const { root, trip } = await setup(true, '', data)
+    trip.selectAttraction(1, null)
+    editDay(trip, { type: 'move', index: 0, to: 1 })
+    await root.button('路线比较与决策回顾').click()
+    await root.button('第 2 天 · 第 2 站 · 西安城墙').click()
+    expect(trip.selectedAttractionKey).toBe('1:1')
+    expect(root.find('section', e => e.props['aria-label'] === '局部关系图').content).toContain('交换两日景点')
+  })
+})
+
 describe('trip workbench', () => {
+  it('previews a checked timing repair, requires confirmation and supports undo', async () => {
+    const response = fixture()
+    response.data!.days[0].timeline = {
+      status: 'FAIL_HARD', suggested_departure: '08:30', estimated_finish: '16:00',
+      total_minutes: 450, break_minutes: 45, travel_minutes: 50,
+    }
+    const proposed = fixture()
+    proposed.message = '故宫与景山互换'
+    proposed.data!.days[0].attractions.reverse()
+    vi.spyOn(api, 'previewTripRepair').mockResolvedValue(proposed)
+    const { trip, root } = await setup(true, '', response)
+    expect(root.content).toContain('存在时间冲突')
+    expect(root.content).toContain('08:30 出发')
+    await root.button('查看修复建议').click()
+    await nextTick()
+    expect(root.content).toContain(proposed.message)
+    expect(trip.isDirty).toBe(false)
+    await root.button('保留原安排').click()
+    expect(trip.isDirty).toBe(false)
+    await root.button('查看修复建议').click()
+    await nextTick()
+    await root.button('确认应用到草稿').click()
+    expect(trip.currentDay?.attractions[0].name).toBe('景山')
+    expect(trip.revision).toBe(3)
+    trip.undo()
+    expect(trip.isDirty).toBe(false)
+  })
+
+  it('invalidates a repair after an overnight edit and also marks the next day stale', async () => {
+    const { trip } = await setup()
+    vi.spyOn(api, 'previewTripRepair').mockResolvedValue(fixture())
+    const proposal = await trip.previewRepair(0)
+    editDay(trip, { type: 'update-hotel', hotel: hotel('新酒店', 116), accommodation: '新酒店' })
+    expect(() => proposal.apply!()).toThrow('草稿或版本已有变化')
+    expect(trip.currentDay?.hotel?.name).toBe('新酒店')
+    expect(trip.draftPlan?.days[1].schedule_stale).toBe(true)
+  })
+
+  it('separates advice, unverified details and confirmed conflicts regardless of severity', async () => {
+    const data = fixture()
+    data.data!.days[0].warnings = ['estimate_notice', 'hours_unknown', 'closed_day'].map(code =>
+      ({ code, message: code, severity: 'info' as const }))
+    const { root } = await setup(true, '', data)
+    await root.button('行程语义图谱').click()
+    for (const text of ['确认冲突 1', '待核实 1', '建议与说明 1']) expect(root.content).toContain(text)
+  })
+
+  it('shows only the actual stop evidence and clears the old source and tips on replacement', async () => {
+    const data = fixture()
+    const day = data.data!.days[0]
+    day.attractions[0].visit_id = 'unique-1'
+    day.attractions[0].sources = [{ kind: 'note', title: '原景点攻略', url: '', fetched_at: '' }]
+    data.data!.planning_brief = { priority_spots: ['故宫'] }
+    const { root, trip } = await setup(true, '', data)
+    expect(root.content).toContain('名称匹配行程重点 · 故宫')
+    expect(root.content).toContain('未记录当时的安排原因')
+    editDay(trip, { type: 'move', index: 0, to: 1 })
+    expect(trip.currentDay!.attractions[1].visit_id).toBe('unique-1')
+    editDay(trip, { type: 'update-stop', index: 1, patch: { name: '新地点' } })
+    const changed = trip.currentDay!.attractions[1]
+    expect(changed.visit_id).not.toBe('unique-1')
+    expect(changed.sources).toEqual([])
+    expect(changed.reservation_required).toBe(false)
+    expect(changed.reservation_tips).toBe('')
+    expect(changed.opening_hours).toBeUndefined()
+    await nextTick()
+    expect(root.content).not.toContain('原景点攻略')
+    trip.undo()
+    expect(trip.currentDay!.attractions[1].visit_id).toBe('unique-1')
+    trip.redo()
+    expect(trip.currentDay!.attractions[1].visit_id).toBe(changed.visit_id)
+  })
+
+  it('rechecks both days in one undoable operation without publishing stale graph alerts', async () => {
+    const data = fixture()
+    const [first, second] = data.data!.days
+    first.hotel = hotel('原住处', 116)
+    first.timeline = { status: 'PASS', break_minutes: 0, total_minutes: 310, outbound_minutes: 22 }
+    second.timeline = { status: 'FAIL_HARD', break_minutes: 0, total_minutes: 525, inbound_minutes: 65 }
+    second.warnings = [{ code: 'day_limit', message: '旧的超时警报', severity: 'warning' }]
+    data.graph_data!.nodes.push({ id: 'risk_1_0', category: 0, node_type: 'risk', name: '旧的超时警报',
+      day_index: 1, symbolSize: 22 })
+    data.graph_data!.edges.push({ source: '2', target: 'risk_1_0', edge_type: 'warning' })
+    const { root, trip } = await setup(true, '', data)
+    editDay(trip, { type: 'update-hotel', hotel: hotel('新住处', 118), accommodation: '新住处' })
+    await nextTick()
+    expect(trip.graphData!.nodes.some(n => n.id === 'risk_1_0')).toBe(false)
+    expect(trip.graphData!.edges.some(e => e.target === 'risk_1_0')).toBe(false)
+    expect(root.content).toContain('修改影响 · 2 天')
+    expect(root.content).toContain('65 分钟 → 待核实')
+    const check = vi.spyOn(api, 'checkTripImpact').mockImplementation(async (plan_id, plan, indices, revision) => {
+      for (const i of indices) {
+        plan.days[i].schedule_stale = false
+        plan.days[i].timeline = { status: 'PASS', inbound_minutes: 25, total_minutes: 380, break_minutes: 0 }
+      }
+      return { success: true, message: '', data: plan, plan_id, revision, graph_data: trip.graphData! }
+    })
+    await root.button('复核受影响日期').click()
+    expect(check).toHaveBeenCalledWith('p', expect.anything(), [0, 1], 3)
+    expect(root.content).toContain('65 分钟 → 25 分钟')
+    expect(trip.revision).toBe(3)
+    trip.undo()
+    expect(trip.draftPlan!.days[1].schedule_stale).toBe(true)
+    trip.undo()
+    expect(trip.graphData).toEqual(data.graph_data)
+    expect(trip.isDirty).toBe(false)
+  })
+
+  it('rejects an in-flight impact response after another edit', async () => {
+    const { trip } = await setup()
+    vi.spyOn(api, 'checkTripImpact').mockImplementation(async () => {
+      trip.draftPlan!.days[0].start_time = '07:00'
+      return fixture()
+    })
+    await expect(trip.checkImpact([0])).rejects.toThrow('草稿已有变化')
+    expect(trip.currentDay?.start_time).toBe('07:00')
+    expect(trip.canUndo).toBe(false)
+  })
+
+  it('keeps price-only edits out of time impact and shows a real repair as historical after a change', async () => {
+    const data = fixture()
+    const day = data.data!.days[0]
+    day.attractions[0].visit_id = 'a'
+    day.attractions[1].visit_id = 'b'
+    data.data!.decisions = [{ id: 'x', kind: 'repair', revision: 1, visit_ids: ['a'], day_indices: [0],
+      codes: ['closed_day'], evidence: ['周一闭馆'], summary: '已调整参观顺序', checked_at: '',
+      before: ['原先安排'], after: ['最新安排'], before_count: 1, after_count: 0,
+      basis: [[day.date, null, '', '', '地铁', null, null, [['a','故宫',116,39,90,0],['b','景山',117,39,90,0]], ['lunch']]] }]
+    const { trip, root } = await setup(true, '', data)
+    expect(root.content).toContain('与当前安排一致')
+    editDay(trip, { type: 'price', index: 0, value: 40 })
+    await nextTick()
+    expect(root.content).not.toContain('修改影响 ·')
+    editDay(trip, { type: 'duration', index: 0, value: 40 })
+    await nextTick()
+    expect(root.content).toContain('安排变动，待复核')
+    editDay(trip, { type: 'delete', index: 0 })
+    await nextTick()
+    expect(root.content).toContain('原景点已替换或移除')
+  })
+
   it('relocates from the warning dialog, preserves XHS and redraws both route views with undo', async () => {
     const response = fixture()
     const day = response.data!.days[0]
@@ -347,6 +651,8 @@ describe('trip workbench', () => {
     await root.find('button', el => el.content.includes('116.00000')).click()
     expect(trip.selectedAttractionKey).toBe('0:0')
     await root.button('行程语义图谱').click()
+    expect(chart.setOption).not.toHaveBeenCalled()
+    await root.button('完整图谱').click()
     await vi.dynamicImportSettled()
     expect(chart.dispatchAction).toHaveBeenCalledWith({ type: 'highlight', seriesIndex: 0, dataIndex: 0 })
     await root.find('article', el => el.content.includes('景山')).click()

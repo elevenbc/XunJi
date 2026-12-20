@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { CalendarDays, MapPinned, Network, Wallet } from 'lucide-vue-next'
 import WorkbenchToolbar from '@/components/workbench/WorkbenchToolbar.vue'
 import DayTimelinePane from '@/components/workbench/DayTimelinePane.vue'
 import AmapCanvas from '@/components/workbench/AmapCanvas.vue'
 import TripGraphCanvas from '@/components/workbench/TripGraphCanvas.vue'
+import type { GraphMode } from '@/components/workbench/graphProjection'
 import BudgetWeatherPanel from '@/components/workbench/BudgetWeatherPanel.vue'
 import { cachedTrip, cacheTrip, currentPlanId } from '@/platform/tripSession'
 import { useTripStore } from '@/stores/trip'
@@ -30,7 +31,21 @@ const panes = [
 ] as const
 type Pane = typeof panes[number]['id']
 const panel = ref<Pane>('map')
+const graphMode = ref<GraphMode>('overview')
+const graphPane = ref<InstanceType<typeof TripGraphCanvas>>()
+async function showGraph(mode: GraphMode) {
+  graphMode.value = mode
+  switchPane('graph')
+  await nextTick()
+  graphPane.value?.focusPanel()
+}
 const timeline = ref(true)
+const dayPane = ref<InstanceType<typeof DayTimelinePane>>()
+async function returnToTimeline() {
+  timeline.value = true
+  await nextTick()
+  dayPane.value?.focusSelection()
+}
 const desktop = ref(true)
 const showTimeline = computed(() => desktop.value || timeline.value)
 const showPanel = computed(() => desktop.value || !timeline.value)
@@ -75,6 +90,7 @@ onMounted(() => {
     const controller = new AbortController()
     failure.value = ''
     timeline.value = true
+    graphMode.value = 'overview'
     opening.value = true
     // A query change can arrive while the previous SSE stream is closing.
     const stop = trip.busy ? watch(() => trip.busy, busy => {
@@ -99,7 +115,8 @@ onUnmounted(() => media?.removeEventListener('change', resize))
         :aria-pressed="!timeline && panel === tab.id" @click="switchPane(tab.id)">{{ tab.short }}</button>
     </nav>
     <div class="grid min-h-0 flex-1 grid-cols-1 grid-rows-1 gap-4 px-2 lg:grid-cols-12 lg:px-5">
-      <DayTimelinePane v-show="showTimeline" :visible="showTimeline" class="lg:col-span-6" @open-settings="$emit('open-settings')" />
+      <DayTimelinePane ref="dayPane" v-show="showTimeline" :visible="showTimeline" class="lg:col-span-6"
+        @graph="showGraph" @locate-stop="switchPane('map')" @open-settings="$emit('open-settings')" />
       <aside v-if="showPanel" class="panel my-3 flex min-h-0 flex-col gap-4 p-3 sm:p-4 lg:sticky lg:top-3 lg:col-span-6 lg:mb-5">
         <nav class="hidden shrink-0 gap-2 border-b pb-3 lg:flex" aria-label="行程详情">
           <button v-for="tab in panes" :key="tab.id" class="chip min-h-10"
@@ -109,7 +126,7 @@ onUnmounted(() => media?.removeEventListener('change', resize))
         </nav>
         <div class="flex min-h-0 flex-1 flex-col">
           <AmapCanvas v-if="panel === 'map'" @open-settings="$emit('open-settings')" />
-          <TripGraphCanvas v-else-if="panel === 'graph'" />
+          <TripGraphCanvas v-else-if="panel === 'graph'" ref="graphPane" v-model="graphMode" @timeline="returnToTimeline" />
           <BudgetWeatherPanel v-else />
         </div>
       </aside>

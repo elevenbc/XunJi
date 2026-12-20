@@ -14,6 +14,12 @@ it('keeps independent city and regional stays and submits the regional 30-day li
   const submit = () => (root.find('form', () => true).props.onSubmit as (e: Event) => void)(new Event('submit'))
   try {
     await root.button('北京').click()
+    submit()
+    expect(generate.mock.calls[0][0]).not.toHaveProperty('compare_routes')
+    const checkbox = root.find('input', el => el.props.type === 'checkbox')
+    ;(checkbox.props['onUpdate:modelValue'] as (value: boolean) => void)(true)
+    submit()
+    expect(generate.mock.calls[1][0]).toHaveProperty('compare_routes', true)
     await root.button('省域环线').click()
     await root.button('新疆').click()
     expect(root.content).toContain('省域模式只需填总天数')

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import api, { generateTripPlan, resumeTripPlan, getRuntimeApiBaseUrl } from '../api'
+import api, { chooseTripRoute, generateTripPlan, resumeTripPlan, getRuntimeApiBaseUrl } from '../api'
 import type { TripFormData } from '@/types'
 
 const result = { success: true, plan_id: 'abc', message: '完成' }
@@ -22,6 +22,25 @@ afterEach(() => {
 })
 
 describe('trip progress', () => {
+  const waiting = { ...task, status: 'waiting', stage: 'route_choice', message: '请选择',
+    choice: { options: [], recommended: 'primary' } }
+
+  it.each(['sse', 'ws', 'poll'])('pauses %s for selection without submitting another plan', async channel => {
+    const transport = class extends Channel {
+      constructor() { super(); queueMicrotask(() => this.send(waiting)) }
+    }
+    vi.stubGlobal('EventSource', channel === 'sse' ? transport : undefined)
+    vi.stubGlobal('WebSocket', channel === 'ws' ? transport : undefined)
+    const get = vi.spyOn(api, 'get').mockResolvedValue({ data: waiting })
+    const post = vi.spyOn(api, 'post').mockResolvedValue({ data: result })
+    await expect(resumeTripPlan('abc')).resolves.toMatchObject({ choice: waiting.choice, plan_id: 'abc' })
+    expect(get).toHaveBeenCalledTimes(channel === 'poll' ? 1 : 0)
+    expect(close).toHaveBeenCalledTimes(channel === 'poll' ? 0 : 1)
+    expect(post).not.toHaveBeenCalled()
+    await expect(chooseTripRoute('abc', 'alternative')).resolves.toEqual(result)
+    expect(post).toHaveBeenCalledWith('/api/trip/tasks/abc/choice', { route_id: 'alternative' }, expect.anything())
+  })
+
   it('submits once, streams the initial task and releases the connection after completion', async () => {
     const post = vi.spyOn(api, 'post').mockResolvedValue({ data: task })
     const created = vi.fn()

@@ -141,6 +141,8 @@ def validate_plan_invariants(plan: TripPlan, request: TripRequest) -> None:
 
 def _validate(data, request: TripRequest) -> TripPlan:
     if isinstance(data, dict):
+        data.pop("planning_report", None)
+        data.pop("decisions", None)
         data.setdefault("city", request.city)
         data.setdefault("start_date", request.start_date)
         data.setdefault("end_date", request.end_date)
@@ -159,13 +161,15 @@ def _validate(data, request: TripRequest) -> TripPlan:
         for day in days if isinstance(days, list) else []:
             if not isinstance(day, dict):
                 continue
+            for field in ("timeline", "timing", "wait_before", "warnings", "schedule_checked_at", "schedule_stale"):
+                day.pop(field, None)
             items = [day.get("hotel")]
             for key in ("attractions", "meals"):
                 if isinstance(day.get(key), list):
                     items.extend(day[key])
             for item in items:
                 if isinstance(item, dict):
-                    for field in ("poi_id", "sources", "name_zh", "ticket_price_source", "opening_hours",
+                    for field in ("visit_id", "poi_id", "sources", "name_zh", "ticket_price_source", "opening_hours",
                                   "travel_source", "travel_minutes", "estimated_arrival", "estimated_departure"):
                         item.pop(field, None)
     try:

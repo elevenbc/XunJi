@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from contextlib import nullcontext
 from unittest.mock import patch
 
 from app.models.schemas import Location, POIInfo, TripPlan, WeatherInfo
@@ -38,6 +39,20 @@ class StagedMaps:
         if name in POINTS:
             lon, lat = POINTS[name]
             return Location(longitude=lon, latitude=lat)
+
+    async def anchor(self, name, city):
+        return await self.ageocode(name, city)
+
+    async def lookup(self, stop, city):
+        return {"id": stop.poi_id, "name": stop.name,
+                "location": f"{stop.location.longitude},{stop.location.latitude}",
+                "business": {"opentime_week": self.stops[stop.name].hours}}
+
+    async def travel(self, origin, destination, city, transportation):
+        def key(point):
+            coords = tuple(map(float, point.split(",")))
+            return next((k for k, v in POINTS.items() if v == coords), "")
+        return LEGS.get((key(origin), key(destination)), (20, 0))[0]
 
     async def aget_route_leg(self, origin, destination, mode):
         def key(loc):
@@ -134,7 +149,7 @@ async def run_staged(case, repository):
             dict(city="新疆", name="喀纳斯月亮湾", longitude=87.05, latitude=48.66,
                  sources=[dict(kind="note", title="喀纳斯冬季攻略", url="fixture://moon", fetched_at="2026-12-01")]),
         ], [])
-    planner = DomesticTripPlanner(model, maps, repository)
+    planner = DomesticTripPlanner(model, maps, repository, verification_factory=lambda: nullcontext(maps))
     with patch("app.services.xhs_service.search_xhs_attractions", return_value="攻略建议留足转场时间"):
         plan = await planner.plan_trip(case.request())
     return plan, planner.last_metrics, model, maps
@@ -146,6 +161,8 @@ async def evaluate_staged(case, repository):
     stops = [a for d in plan.days for a in d.attractions]
     grounded = [*stops, *(d.hotel for d in plan.days if d.hotel), *(m for d in plan.days for m in d.meals)]
     checks = {
+        "final_check": all(d.timeline and not d.schedule_stale for d in plan.days)
+                       and metrics.review_stop not in {"deadline", "unavailable"},
         "json_valid": TripPlan.model_validate_json(plan.model_dump_json()) == plan,
         "itinerary": [(d.city, d.zone, d.overnight_zone, sorted(a.name for a in d.attractions)) for d in plan.days]
                      == [(*itinerary[:3], sorted(s.name for s in day)) for itinerary, day in zip(case.itinerary, case.days)],

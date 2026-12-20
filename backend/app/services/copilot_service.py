@@ -19,6 +19,7 @@ from .chat_service import MISSING_KEY, chat_messages, invoke_text
 from .domestic_trip_service import normalize_poi_name, recalculate_budget
 from .geo import is_domestic
 from .knowledge_graph_service import build_knowledge_graph
+from .decisions import ensure_visits
 from .llm_service import get_llm
 
 Index = Annotated[int, Field(ge=0)]
@@ -247,6 +248,8 @@ def _refresh_schedule(original: DayPlan, day: DayPlan) -> None:
     duration_changed = [s.visit_duration for s in original.attractions] != [s.visit_duration for s in day.attractions]
     if route_changed or duration_changed or original.start_time != day.start_time:
         day.schedule_stale = True
+        day.timeline = None
+        day.wait_before.clear()
         day.warnings = []
         for stop in day.attractions:
             stop.estimated_arrival = stop.estimated_departure = None
@@ -361,5 +364,6 @@ async def run_copilot(
     updated, diff, rejected = await asyncio.to_thread(apply_copilot_actions, plan, actions, repository=repository)
     if diff is None:
         return CopilotResponse(reply=reply, rejected_actions=rejected)
+    ensure_visits(updated)
     return CopilotResponse(reply=reply, proposed_plan=updated, proposed_graph=build_knowledge_graph(updated, language="zh"),
                            diff=diff, rejected_actions=rejected)

@@ -16,6 +16,7 @@ export type DayEdit =
   | { type: 'delete-meal'; index: number }
 
 const money = (n = 0) => Number.isFinite(n) && n >= 0
+const newVisitId = () => globalThis.crypto?.randomUUID?.() ?? 'local-' + Date.now() + '-' + Math.random().toString(36).slice(2)
 const sum = (items: (number | undefined)[]) =>
   items.reduce<number>((total, n) => total + Math.round((n ?? 0) * 100), 0) / 100
 
@@ -35,6 +36,8 @@ function updateBudget(plan: TripPlan, type: DayEdit['type']) {
 
 function invalidateSchedule(day: DayPlan, order: number[], changedRoute: boolean, corrected?: number) {
   day.schedule_stale = true
+  day.timeline = null
+  day.wait_before = {}
   day.warnings = (day.warnings ?? []).flatMap(w => {
     if (w.code !== 'location_outlier' || w.attraction_index == null) return []
     const index = order.indexOf(w.attraction_index)
@@ -59,6 +62,8 @@ export function editDay(trip: ReturnType<typeof useTripStore>, edit: DayEdit) {
   if (trip.busy || !trip.draftPlan || !trip.currentDay) return
   const dayIndex = trip.selectedDayIndex
   const plan = clonePlan(trip.draftPlan)
+  // Old plans have no visit IDs. Assign them on a draft, never on the saved snapshot.
+  for (const d of plan.days) for (const item of d.attractions) item.visit_id ||= newVisitId()
   const day = plan.days[dayIndex]
   const list = day.attractions
   const original = [...list]
@@ -66,6 +71,7 @@ export function editDay(trip: ReturnType<typeof useTripStore>, edit: DayEdit) {
   let corrected: number | undefined
   let timing = false
   let route = false
+  const affected = [dayIndex]
   if (edit.type === 'start') {
     if (!edit.value || edit.value === (day.start_time || '09:00')) return
     day.start_time = edit.value
@@ -74,6 +80,9 @@ export function editDay(trip: ReturnType<typeof useTripStore>, edit: DayEdit) {
     if (!money(edit.hotel?.estimated_cost) || !money(edit.accommodation_cost)) return
     // Explicit airport/station labels are independent of the hotel.
     const oldName = day.hotel?.name
+    const changed = oldName !== edit.hotel?.name || (day.hotel?.poi_id || '') !== (edit.hotel?.poi_id || '') ||
+      day.hotel?.location?.longitude !== edit.hotel?.location?.longitude ||
+      day.hotel?.location?.latitude !== edit.hotel?.location?.latitude
     if (oldName) {
       const nextDay = plan.days[dayIndex + 1]
       const label = edit.hotel?.name || null
@@ -83,15 +92,18 @@ export function editDay(trip: ReturnType<typeof useTripStore>, edit: DayEdit) {
     day.hotel = edit.hotel
     day.accommodation = edit.accommodation
     day.accommodation_cost = edit.hotel ? 0 : edit.accommodation_cost ?? 0
+    timing = changed
+    if (changed && plan.days[dayIndex + 1]) affected.push(dayIndex + 1)
   } else if (edit.type === 'add-meal' || edit.type === 'update-meal' || edit.type === 'delete-meal') {
     if ('meal' in edit && (!edit.meal.name.trim() || !money(edit.meal.estimated_cost))) return
     if ('index' in edit && !day.meals[edit.index]) return
+    timing = edit.type !== 'update-meal' || day.meals[edit.index].type !== edit.meal.type
     if (edit.type === 'add-meal') day.meals.push(edit.meal)
     else if (edit.type === 'update-meal') day.meals[edit.index] = edit.meal
     else day.meals.splice(edit.index, 1)
   } else if (edit.type === 'add-stop') {
     if (list.length >= 20 || !validStop(edit.stop)) return
-    selected = list.push({ ...edit.stop, ticket_price_source: 'manual' }) - 1
+    selected = list.push({ ...edit.stop, visit_id: newVisitId(), ticket_price_source: 'manual' }) - 1
     route = true
   } else {
     const stop = list[edit.index]
@@ -99,7 +111,7 @@ export function editDay(trip: ReturnType<typeof useTripStore>, edit: DayEdit) {
     selected = edit.index
     switch (edit.type) {
       case 'update-stop': {
-        const next = { ...stop, ...edit.patch }
+        const next = { ...stop, ...edit.patch, visit_id: stop.visit_id }
         if (!validStop(next)) return
         const moved = next.name !== stop.name || next.location.longitude !== stop.location.longitude ||
           next.location.latitude !== stop.location.latitude
@@ -109,11 +121,23 @@ export function editDay(trip: ReturnType<typeof useTripStore>, edit: DayEdit) {
         if (route) {
           if (moved) corrected = edit.index
           next.name_zh = next.name
-          delete next.opening_hours
-          delete next.image_url
+          next.opening_hours = undefined
+          next.image_url = undefined
           if (!('poi_id' in edit.patch)) next.poi_id = ''
         }
-        if (route || edit.patch.sources) {
+        const outlier = day.warnings?.some(w => w.code === 'location_outlier' && w.attraction_index === edit.index)
+        const correction = (!!next.poi_id && next.poi_id === stop.poi_id && next.name === stop.name) ||
+          (outlier && (next.name === stop.name || (!!next.poi_id && next.name === (day.zone ?? '') + stop.name)))
+        if (route && !correction) {
+          next.visit_id = newVisitId()
+          next.sources = (edit.patch.sources ?? []).filter(s => !stop.sources?.some(old =>
+            old.kind === s.kind && old.url === s.url && old.title === s.title))
+          if (next.reservation_tips === stop.reservation_tips) next.reservation_tips = ''
+          if (next.reservation_required === stop.reservation_required) next.reservation_required = false
+          if (next.description === stop.description) next.description = ''
+          next.rating = undefined
+          if (next.poi_id === stop.poi_id) next.poi_id = ''
+        } else if (route || edit.patch.sources) {
           const keep = stop.sources?.filter(s => s.kind !== 'amap') ?? []
           next.sources = [...keep, ...(edit.patch.sources ?? []).filter(s =>
             (s.kind !== 'amap' || !route || next.poi_id) &&
@@ -151,12 +175,15 @@ export function editDay(trip: ReturnType<typeof useTripStore>, edit: DayEdit) {
     }
   }
   const order = list.map(a => original.indexOf(a))
-  if (timing || route) invalidateSchedule(day, order, route, corrected)
   let graph = trip.graphData
   if (edit.type !== 'lock') {
     updateBudget(plan, edit.type)
     graph = clonePlan(graph ?? { nodes: [], edges: [], categories: [] })
-    updateDayGraph(graph, plan, dayIndex, order)
+    for (const i of affected) {
+      const mapping = i === dayIndex ? order : plan.days[i].attractions.map((_, slot) => slot)
+      if (timing || route) invalidateSchedule(plan.days[i], mapping, route, i === dayIndex ? corrected : undefined)
+      updateDayGraph(graph, plan, i, mapping)
+    }
   }
   trip.mutateDraft(plan, graph)
   trip.selectAttraction(dayIndex, selected)

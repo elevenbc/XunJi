@@ -10,6 +10,7 @@ import type {
   KnowledgeFilters,
   POIInfo,
   PlanRevisionSummary,
+  RouteId,
   RuntimeSettings,
   TripChatRequest,
   TripChatResponse,
@@ -356,6 +357,10 @@ const resolveTaskWsUrl = (wsUrl: string): string =>
 // Only transport errors should switch channels. A failed task is terminal.
 class StreamDisconnected extends Error {}
 
+function waiting(event: TripTaskEvent): TripPlanResponse {
+  return { success: true, plan_id: event.plan_id, message: event.message, choice: event.choice }
+}
+
 function streamTask(
   connect: () => EventSource | WebSocket,
   options?: GenerateTripPlanOptions
@@ -392,6 +397,7 @@ function streamTask(
       clearTimeout(timer)
       try { options?.onTaskEvent?.(event) } catch (error) { return finish(error) }
       if (event.status === 'completed' && event.result) finish(undefined, event.result)
+      else if (event.status === 'waiting' && event.choice) finish(undefined, waiting(event))
       else if (event.status === 'failed') finish(new Error(event.error || event.message || t('api.generateTripPlanFailed')))
       else if (event.status !== 'processing') disconnect()
     }
@@ -427,6 +433,7 @@ async function trackTask(taskId: string, options?: GenerateTripPlanOptions, wsUr
       message: status.message || status.progress_text || status.error || (done ? '规划完成' : '正在处理'),
     })
     if (status.status === 'completed' && status.result) return status.result as TripPlanResponse
+    if (status.status === 'waiting' && status.choice) return waiting(status)
     if (done) throw new Error(status.error || t('api.generateTripPlanFailed'))
     await new Promise(resolve => setTimeout(resolve, 2500))
   }
@@ -469,6 +476,14 @@ const tripEditError = (error: unknown): Error => {
     { status: response?.status })
 }
 
+export async function chooseTripRoute(taskId: string, route_id: RouteId): Promise<TripPlanResponse> {
+  try {
+    return (await apiClient.post<TripPlanResponse>(
+      `/api/trip/tasks/${encodeURIComponent(taskId)}/choice`, { route_id }, { timeout: 105000 }
+    )).data
+  } catch (error) { throw tripEditError(error) }
+}
+
 export async function saveTripPlan(planId: string, plan: TripPlan, revision: number): Promise<TripPlanResponse> {
   try {
     const response = await apiClient.put(planPath(planId), { plan, expected_revision: revision })
@@ -482,6 +497,22 @@ export async function checkTripDay(planId: string, plan: TripPlan, dayIndex: num
       plan, day_index: dayIndex, expected_revision: revision,
     }, { timeout: 120000 })
     return response.data
+  } catch (error) { throw tripEditError(error) }
+}
+
+export async function checkTripImpact(planId: string, plan: TripPlan, indices: number[], revision: number) {
+  try {
+    return (await apiClient.post<TripPlanResponse>(planPath(planId) + '/check-impact', {
+      plan, day_indices: indices, expected_revision: revision,
+    }, { timeout: 120000 })).data
+  } catch (error) { throw tripEditError(error) }
+}
+
+export async function previewTripRepair(planId: string, plan: TripPlan, dayIndex: number, revision: number) {
+  try {
+    return (await apiClient.post<TripPlanResponse>(planPath(planId) + '/repair-preview', {
+      plan, day_index: dayIndex, expected_revision: revision,
+    }, { timeout: 75000 })).data
   } catch (error) { throw tripEditError(error) }
 }
 
@@ -562,8 +593,8 @@ export async function listPlanRevisions(planId: string) {
   return (await apiClient.get<{ items: PlanRevisionSummary[] }>(`${planPath(planId)}/revisions`)).data.items
 }
 
-export async function getPlanRevision(planId: string, revision: number) {
-  return (await apiClient.get<TripPlanResponse>(`${planPath(planId)}/revisions/${revision}`)).data
+export async function getPlanRevision(planId: string, revision: number, signal?: AbortSignal) {
+  return (await apiClient.get<TripPlanResponse>(`${planPath(planId)}/revisions/${revision}`, { signal })).data
 }
 
 export async function searchXhsKnowledgeNotes(payload: { city: string; keywords?: string; limit?: number }) {

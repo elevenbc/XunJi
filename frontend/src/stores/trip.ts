@@ -2,6 +2,7 @@ import { computed, ref, shallowRef, toRaw } from 'vue'
 import { defineStore } from 'pinia'
 import * as api from '@/services/api'
 import { errorMessage } from '@/services/errors'
+import { visitPositions } from '@/utils/tripImpact'
 import type {
   KnowledgeGraphData, PlanRevisionSummary, TripHistoryItem, TripPlan, TripPlanResponse, TripTaskEvent,
 } from '@/types'
@@ -43,6 +44,8 @@ export const useTripStore = defineStore('trip', () => {
   const canUndo = computed(() => undoStack.value.length > 0)
   const canRedo = computed(() => redoStack.value.length > 0)
   const currentDay = computed(() => draftPlan.value?.days[selectedDayIndex.value] ?? null)
+  const visitIndex = computed<ReturnType<typeof visitPositions>>(() =>
+    draftPlan.value ? visitPositions(draftPlan.value) : new Map())
 
   async function loadHistory(limit = 8) {
     error.value = ''
@@ -137,15 +140,47 @@ export const useTripStore = defineStore('trip', () => {
                    busy = loading) {
     return run(busy, async () => {
       const draft = draftPlan.value
-      const result = await request(planId.value, snapshot().plan, revision.value)
-      if (draft !== draftPlan.value) throw new Error('草稿已有变化，请重试')
+      const base = snapshot().plan
+      const id = planId.value
+      const rev = revision.value
+      const body = JSON.stringify(base)
+      const result = await request(id, base, rev)
+      if (draft !== draftPlan.value || id !== planId.value || rev !== revision.value ||
+        body !== JSON.stringify(draftPlan.value)) throw new Error('草稿已有变化，请重试')
       mutateDraft(requirePlan(result), result.graph_data ?? null)
       return result
     })
   }
 
   const optimizeDraftRoute = () => preview(api.optimizeTripRoute, optimizing)
+  function previewRepair(day: number) {
+    return run(loading, async () => {
+      const draft = draftPlan.value
+      const base = snapshot().plan
+      const rev = revision.value
+      const id = planId.value
+      const proposal = await api.previewTripRepair(id, base, day, rev)
+      function ensureCurrent() {
+        if (draft !== draftPlan.value || id !== planId.value || rev !== revision.value ||
+            proposal.revision !== rev || JSON.stringify(base) !== JSON.stringify(draftPlan.value))
+          throw new Error('草稿或版本已有变化，请重新获取建议')
+      }
+      ensureCurrent()
+      return {
+        message: proposal.message,
+        apply: proposal.data ? () => {
+          ensureCurrent()
+          mutateDraft(requirePlan(proposal), proposal.graph_data ?? null)
+        } : null,
+      }
+    })
+  }
   const checkDraftDay = (day: number) => preview((id, plan, rev) => api.checkTripDay(id, plan, day, rev))
+  const checkImpact = (indices: number[]) => preview(async (id, plan, rev) => {
+    const result = await api.checkTripImpact(id, plan, indices, rev)
+    if (result.revision !== rev || result.plan_id !== id) throw new Error('行程版本已变化，请重新复核')
+    return result
+  })
   const replanDraftDay = (day: number, instruction: string, onProgress?: (event: TripTaskEvent) => void) =>
     preview((id, plan, rev) => api.replanTripDay(id, plan, day, instruction, rev, onProgress))
   const loadRevisionSnapshot = (rev: number) => preview(id => api.getPlanRevision(id, rev))
@@ -186,9 +221,9 @@ export const useTripStore = defineStore('trip', () => {
 
   return {
     planId, savedResponse, draftPlan, graphData, revision, revisions, isEditing, undoStack, redoStack,
-    selectedDayIndex, selectedAttractionKey, loading, saving, optimizing, busy, error, history, activeTask,
+    selectedDayIndex, selectedAttractionKey, visitIndex, loading, saving, optimizing, busy, error, history, activeTask,
     isDirty, canUndo, canRedo, currentDay, loadHistory, setTripResponse, loadPlanById, mutateDraft,
     undo, redo, resetDraft, selectAttraction, optimizeDraftRoute, checkDraftDay, replanDraftDay,
-    saveDraft, loadRevisions, loadRevisionSnapshot,
+    saveDraft, loadRevisions, loadRevisionSnapshot, previewRepair, checkImpact,
   }
 })
