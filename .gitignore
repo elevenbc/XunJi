@@ -28,3 +28,6 @@ __pycache__/
 *.log
 .pytest_cache/
 
+# Personal interview notes (kept locally, excluded from product repo)
+*面试手册*.md
+
