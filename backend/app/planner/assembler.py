@@ -2,13 +2,14 @@
 
 import re
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from ..models.schemas import Attraction, DayPlan, Hotel, Meal, TripPlan, TripRequest, WeatherInfo
+from ..services.domestic_trip_service import nightly_estimate
 from ..services.geo import is_domestic
 from .candidates import CandidateRegistry, POICandidate
 from .intent import PlanningBrief
-from .skeleton import RouteSkeleton
+from .skeleton import RouteSkeleton, normalize_text_list
 
 
 class DraftStop(BaseModel):
@@ -60,6 +61,18 @@ class PlanDraft(BaseModel):
     tradeoffs: list[str] = Field(default_factory=list)
     overall_suggestions: str = ""
 
+    @field_validator("tradeoffs", mode="before")
+    @classmethod
+    def normalize_tradeoffs(cls, value):
+        return normalize_text_list(value)
+
+    @field_validator("overall_suggestions", mode="before")
+    @classmethod
+    def normalize_suggestions(cls, value):
+        if isinstance(value, list):
+            return "\n".join(normalize_text_list(value))
+        return "" if value is None else str(value)
+
 
 def area_key(name: str) -> str:
     return re.sub(r"(?:地区|自治州|市|县|区)$", "", name.rsplit("-", 1)[-1].strip())
@@ -79,6 +92,7 @@ def _fields(item):
 def candidate_stop(item: POICandidate, stop: DraftStop | None = None) -> Attraction:
     details = stop or DraftStop(description=f"游览{item.name}，出发前核实开放时间和入场要求。")
     return Attraction(**_fields(item), name_zh=item.name_zh or item.name,
+                      candidate_id=item.candidate_id, retrieval_channels=item.channels,
                       **details.model_dump(exclude={"candidate_id", "name"}))
 
 
@@ -138,7 +152,9 @@ def assemble_trip_plan(draft: PlanDraft | TripPlan | dict, request: TripRequest,
                              and in_area(c, base, sk.city)), None)
             if item:
                 selected = d.hotel_id == item.candidate_id or d.hotel_name == item.name
-                hotel = Hotel(**_fields(item), estimated_cost=d.hotel_cost if selected else 0)
+                # A replacement hotel cannot inherit the rejected candidate's quote.
+                cost = d.hotel_cost if selected and d.hotel_cost else nightly_estimate(request.accommodation)
+                hotel = Hotel(**_fields(item), estimated_cost=cost)
         meals = []
         for meal in d.meals:
             zone = {"breakfast": sk.start_anchor, "dinner": base}.get(meal.type) or sk.zone

@@ -118,6 +118,17 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["settings"], MASKED)
         self.assertNotIn(COOKIE, str(result))
 
+    async def test_switch_account_avoids_saved_profile(self):
+        await self.manager.start(switch_account=True)
+        await self.wait_for_poll(1)
+        self.launch.assert_awaited_once_with(None)
+        self.assertFalse(self.profile.exists())
+        self.save.assert_not_called()
+        self.context.cookies.return_value = cookies()
+        self.assertEqual((await self.finish())["status"], "completed")
+        self.validate.assert_awaited_once_with(COOKIE)
+        self.save.assert_called_once_with(COOKIE)
+
     async def test_stale_profile_checks_once_until_user_logs_in(self):
         self.context.pages[0].goto.side_effect = TimeoutError()
         self.context.cookies.return_value = cookies("stale")
@@ -130,6 +141,35 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.finish())["status"], "completed")
         self.assertEqual(self.validate.await_args_list, [call("a1=device; web_session=stale"), call(COOKIE)])
         self.save.assert_called_once_with(COOKIE)
+
+    async def test_retry_same_session_after_search_failure(self):
+        self.context.cookies.return_value = cookies()
+        self.validate.side_effect = [(False, "error", f"(code=502) {COOKIE}"), (True, "有效")]
+        started = await self.manager.start(switch_account=True)
+        await self.wait_for_poll(4)
+        failure = self.manager.status()
+        self.assertTrue(failure["can_retry"])
+        self.assertIn("502", failure["message"])
+        self.assertNotIn(COOKIE, str(failure))
+        self.validate.assert_awaited_once()
+        self.save.assert_not_called()
+        with self.assertRaises(ValueError):
+            self.manager.retry("old-session")
+        self.manager.retry(started["session_id"])
+        self.assertEqual((await self.finish())["status"], "completed")
+        self.assertEqual(self.validate.await_count, 2)
+        self.save.assert_called_once_with(COOKIE)
+
+    async def test_failed_validation_timeout_does_not_look_like_missing_scan(self):
+        self.context.cookies.return_value = cookies()
+        self.manager.timeout_seconds = 0.1
+        self.validate.return_value = (False, "expired", "code=-100")
+        await self.manager.start()
+        result = await self.finish()
+        self.assertIn("-100", result["message"])
+        self.assertIn("原配置未更改", result["message"])
+        self.assertFalse(result["can_retry"])
+        self.save.assert_not_called()
 
     async def test_cancel_during_wait(self):
         self.manager.poll_interval = 60
@@ -294,6 +334,15 @@ class XhsSettingsRoutesTests(unittest.TestCase):
             self.assertIn("需包含 a1 和 web_session", response.json()["detail"])
         self.assertFalse(self.runtime.exists())
         self.client_factory.assert_not_called()
+
+    def test_login_mode_conflict_preserves_original_session(self):
+        base = "/api/settings/xhs/login/"
+        started = self.http.post(base + "start?switch_account=true").json()
+        self.assertEqual(self.http.post(base + "start").status_code, 409)
+        self.assertEqual(self.http.post(base + "retry?session_id=other").status_code, 409)
+        self.assertEqual(self.http.get(base + "status").json()["session_id"], started["session_id"])
+        self.assertEqual(self.http.post(base + "cancel").json()["status"], "cancelled")
+        self.assertFalse(self.runtime.exists())
 
     def test_login_routes(self):
         base = "/api/settings/xhs/login/"

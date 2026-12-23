@@ -17,6 +17,7 @@ from app.planner.pipeline import DomesticTripPlanner
 from app.planner.prompts import (DEEP_SCENIC_MODULE, REGIONAL_DRIVING_MODULE, SEASONAL_WINTER_MODULE,
                                  URBAN_TRANSIT_MODULE, build_draft_system_prompt)
 from app.planner.skeleton import parse_skeleton
+from app.services.domestic_trip_service import recalculate_budget
 from app.services.llm_service import LLMResponse
 from evals.runner import _isolated, run_benchmark
 from evals.scenarios import STAGED_SCENARIOS, HUB
@@ -119,8 +120,33 @@ class ModelTests(unittest.TestCase):
     def test_cross_city_hotel_id_cannot_override_the_base(self):
         self.registry.register(POICandidate("杭州酒店", "杭州", role="hotel",
             location=Location(longitude=120.15, latitude=30.25), zones=["西湖"]))
-        self.draft["days"][0]["hotel_id"] = "H002"
-        self.assertEqual(self.assemble().days[0].hotel.name, "东城酒店")
+        self.draft["days"][0].update(hotel_id="H002", hotel_cost=999)
+        self.req.accommodation = "经济型酒店"
+        hotel = self.assemble().days[0].hotel
+        self.assertEqual((hotel.name, hotel.estimated_cost), ("东城酒店", 200))
+
+    def test_missing_hotel_quote_uses_request_tier_once_per_night(self):
+        for tier, expected in (("经济型民宿", 200), ("舒适型酒店", 400), ("高端酒店", 800),
+                               ("豪华型酒店", 800), ("特色民宿", 300)):
+            with self.subTest(tier=tier):
+                self.req.accommodation = tier
+                self.draft["days"][0].update(hotel_id=None, hotel_cost=0)
+                trip = self.assemble()
+                recalculate_budget(trip)
+                self.assertEqual(trip.days[0].hotel.estimated_cost, expected)
+                self.assertIsNone(trip.days[-1].hotel)
+                self.assertEqual((trip.budget.total_hotels, trip.budget.total), (expected, expected))
+
+    def test_budget_preserves_quotes_and_manual_edits(self):
+        self.draft["days"][0]["hotel_cost"] = 278.5
+        trip = self.assemble()
+        recalculate_budget(trip, accommodation="经济型酒店")
+        self.assertEqual(trip.budget.total_hotels, 278.5)
+        trip.days[0].hotel.estimated_cost = 0
+        recalculate_budget(trip)
+        self.assertEqual(trip.budget.total_hotels, 0)
+        recalculate_budget(trip, accommodation="舒适型酒店")
+        self.assertEqual(trip.budget.total_hotels, 400)
 
     def test_missing_draft_day_and_duplicate_index_are_rejected(self):
         self.draft["days"][1]["day_index"] = 0
@@ -205,7 +231,8 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(plan.weather_info), 4)
         self.assertEqual(maps.peak, 6)
         self.assertEqual(len(maps.edges), len(set(maps.edges)))
-        self.assertEqual(metrics.budget_total, sum(len(day.meals)*20 for day in plan.days))
+        self.assertEqual(plan.budget.total_hotels, 300 * (len(plan.days) - 1))
+        self.assertEqual(metrics.budget_total, plan.budget.total_hotels + sum(len(day.meals)*20 for day in plan.days))
         self.assertIn("喀纳斯月亮湾", model.prompts[1])
         self.assertFalse(metrics.critic_triggered)
         self.assertEqual(metrics.violations_after, 0)

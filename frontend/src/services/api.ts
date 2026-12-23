@@ -224,14 +224,22 @@ export async function testXhsCookie(baseURL?: string) {
   return (await apiClient.post<XhsCookieStatus>('/api/settings/test-xhs', null, { baseURL, timeout: 25000 })).data
 }
 
-export async function startXhsLogin(baseURL?: string): Promise<XhsLoginStatus> {
-  return (await apiClient.post<XhsLoginStatus>('/api/settings/xhs/login/start', null, { baseURL, timeout: 15000 })).data
+export async function startXhsLogin(baseURL?: string, switchAccount = false): Promise<XhsLoginStatus> {
+  return (await apiClient.post<XhsLoginStatus>('/api/settings/xhs/login/start', null, {
+    baseURL, timeout: 15000, params: switchAccount ? { switch_account: true } : undefined,
+  })).data
 }
 
 export async function getXhsLoginStatus(baseURL?: string): Promise<XhsLoginStatus> {
   const { data } = await apiClient.get<XhsLoginStatus>('/api/settings/xhs/login/status', { baseURL, timeout: 15000 })
   if (data.status === 'completed') attractionPhotos.clear()
   return data
+}
+
+export async function retryXhsLogin(sessionId: string, baseURL?: string): Promise<XhsLoginStatus> {
+  return (await apiClient.post<XhsLoginStatus>('/api/settings/xhs/login/retry', null, {
+    baseURL, timeout: 15000, params: { session_id: sessionId },
+  })).data
 }
 
 export async function cancelXhsLogin(baseURL?: string): Promise<XhsLoginStatus> {
@@ -611,6 +619,12 @@ export async function importKnowledgeGuide(payload: GuideImportRequest) {
 
 export async function listKnowledgeCities() {
   return (await apiClient.get<{ items: KnowledgeCitySummary[] }>('/api/knowledge/cities')).data.items
+}
+
+export async function retrieveKnowledge(city: string, query: string) {
+  return (await apiClient.post<{
+    mode: string; fallback: boolean; results: string[]; neighbors: string[]
+  }>('/api/knowledge/retrieve', { city, query }, { timeout: 60000 })).data
 }
 
 export async function getKnowledgeCityDetail(city: string, filters?: KnowledgeFilters) {

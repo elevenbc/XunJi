@@ -37,6 +37,11 @@ def reconcile_visits(plan: TripPlan, saved: TripPlan, *, preview=False):
             if correction or same_place:
                 continue
             stop.visit_id = uuid4().hex
+            stop.candidate_id = ""
+            stop.retrieval_channels = []
+            stop.visit_window = None
+            stop.follows = []
+            stop.leg_mode = ""
             stop.sources = [s for s in stop.sources if s not in previous.sources]
             stop.reservation_required = False
             stop.reservation_tips = ""

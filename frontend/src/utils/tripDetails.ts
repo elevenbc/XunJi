@@ -1,4 +1,4 @@
-import type { Attraction, Budget, DayPlan, Hotel, Location, SourceReference, TripPlan } from '@/types'
+import type { Attraction, Budget, DayPlan, Hotel, Location, RouteEndpoint, SourceReference, TripPlan } from '@/types'
 
 export const sourceNames = { xhs: '小红书', amap: '高德核验', note: '导入攻略' }
 export const mealNames = { breakfast: '早餐', lunch: '午餐', dinner: '晚餐', snack: '小吃' }
@@ -78,6 +78,13 @@ function namedAnchor(label: string | null | undefined, fallback: ReturnType<type
   return { kind: 'label' as const, label, address: '', position: null }
 }
 
+function resolvedAnchor(ep?: RouteEndpoint | null) {
+  if (!ep || ep.status === 'not_required') return null
+  const position = ep.status === 'verified' && ep.location ? stopPosition(ep.location) : null
+  return { kind: 'label' as const, label: ep.poi_name || ep.display_name || '待确认', address: '',
+    position: position && domesticPosition(...position) ? position : null }
+}
+
 export function resolveDayEndpoints(plan: TripPlan, dayIndex: number) {
   const day = plan.days[dayIndex]
   if (!day) return { startAnchor: null, endAnchor: null, startHotel: null, endHotel: null }
@@ -87,6 +94,16 @@ export function resolveDayEndpoints(plan: TripPlan, dayIndex: number) {
   const current = hotelAnchor(day.hotel)
   const origin = previous && (sameCity || loop || day.is_transfer_day || day.day_type === 'transfer')
     ? hotelAnchor(previous.hotel) : null
+  const timeline = !day.schedule_stale ? day.timeline : null
+  if (timeline?.origin && timeline.destination) {
+    const startHotel = timeline.origin.reason === 'selected_hotel' ? hotelAnchor(previous?.hotel) : null
+    const endHotel = timeline.destination.reason === 'selected_hotel' ? current : null
+    return {
+      startHotel, endHotel,
+      startAnchor: startHotel ?? resolvedAnchor(timeline.origin),
+      endAnchor: endHotel ?? resolvedAnchor(timeline.destination),
+    }
+  }
   return {
     startHotel: !day.start_anchor || day.start_anchor === previous?.overnight_zone ? origin : null,
     endHotel: day.overnight_zone && (!day.end_anchor || day.end_anchor === day.overnight_zone) ? current : null,

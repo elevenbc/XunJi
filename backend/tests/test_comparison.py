@@ -254,4 +254,5 @@ class ComparisonTests(unittest.IsolatedAsyncioTestCase):
         ctx = retrieve_city_subgraph("北京", repository=repo, top_k_pois=1, goals=[],
             preferences=["北海", "北海公园", "海公园"], weather_forecasts=["中雨"], free_text="北海公园")
         self.assertEqual(ctx.gap_hits, ["首都博物馆"])
-        self.assertEqual([p["name"] for p in ctx.selected_pois], ["北海公园", "首都博物馆", "街心公园"])
+        self.assertEqual([p["name"] for p in ctx.selected_pois], ["北海公园", "首都博物馆"])
+        self.assertEqual([p["name"] for p in ctx.nearby_pois], ["街心公园"])

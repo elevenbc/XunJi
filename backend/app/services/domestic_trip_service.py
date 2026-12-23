@@ -8,12 +8,16 @@ from typing import Optional
 
 import httpx
 
-from ..models.schemas import Attraction, Budget, DayPlan, Location, OpeningHoursInfo, SourceReference, TripPlan
+from ..models.schemas import Attraction, Budget, DayPlan, Location, OpeningHoursInfo, SourceReference, TripPlan, TripWarning
 from ..planner.candidates import is_attraction_poi, normalize_poi_name
 from ..planner.geo_verify import plan_mode, verify_day_locations
 from .amap_service import AmapService
-from .geo import haversine_meters, is_domestic
+from .endpoints import coordinates as _coordinates, map_candidates, resolve_endpoint, same_place_id, suspicious_duration
+from .hours_cache import HoursCache
+from .geo import haversine_meters, is_domestic, is_geocodable
 from .timeline import CHINA_TZ, build_timeline
+
+_TRANSIT = re.compile(r"公交|公共|地铁|transit|public", re.I)
 
 
 def china_now() -> str:
@@ -42,6 +46,9 @@ def match_poi(attraction: Attraction, pois: list[dict], city: str = "", *,
         if not is_attraction_poi(name, _text(poi.get("type")), _text(poi.get("typecode")), allow_shopping=True):
             continue
         candidate = normalize_poi_name(name)
+        if (re.fullmatch(r"[A-Za-z0-9]{6,24}", attraction.poi_id or "")
+                and poi.get("id") and attraction.poi_id != poi["id"]):
+            continue
         score = SequenceMatcher(None, target, candidate).ratio()
         if not target or score < 0.8:
             continue
@@ -72,8 +79,11 @@ class DomesticMapClient:
         self.client = httpx.AsyncClient(timeout=6, trust_env=False)
         self.limit = asyncio.Semaphore(5)
         self.poi_cache: dict[tuple, Optional[dict]] = {}
-        self.route_cache: dict[tuple, Optional[int]] = {}
+        self.route_cache: dict[tuple, tuple[int, str] | None] = {}
         self.anchors: dict[tuple, Location | None] = {}
+        self.hours_cache = HoursCache()
+        self.hubs, self.place_ids = {}, {}
+        self.checked_anchors = set()
         self.hotel_cache: dict[tuple, Location | None] = {}
 
     def retry_missing(self, days):
@@ -86,10 +96,112 @@ class DomesticMapClient:
                 if value is None or (cache is self.poi_cache and key[:2] in names):
                     del cache[key]
 
+    async def _place_rows(self, name, city):
+        if (name, city) not in self.place_ids:
+            data = await self._get("v5/place/text", {
+                "keywords": name, "region": city, "city_limit": "true", "page_size": 5,
+            })
+            self.place_ids[name, city] = data.get("pois") or []
+        return self.place_ids[name, city]
+
+    async def exact_place(self, name, city, at=None, visit_id=None, visit_point=None):
+        return same_place_id(await self._place_rows(name, city), name, city, at, visit_id, visit_point)
+
+    async def named_hotel(self, name, city):
+        rows = [r for r in await self._place_rows(name, city) if isinstance(r, dict)
+                and str(r.get("typecode")).startswith("10") and r.get("name") == name]
+        if len(rows) == 1 and rows[0].get("id"):
+            lon, lat = map(float, rows[0]["location"].split(","))
+            if is_domestic(lon, lat):
+                return rows[0]["id"], Location(longitude=lon, latitude=lat)
+        return None, None
+
+    async def transport_poi(self, name, city):
+        regional = self.route_mode in {"regional_loop", "province", "regional"}
+        key = (name, city, regional)
+        if key not in self.hubs:
+            data = await self._get("v5/place/text", {
+                "keywords": name, "region": city, "city_limit": "true", "page_size": 10,
+            })
+            local = data.get("pois") or []
+            result = map_candidates(local, name, city)
+            # Multiple local identities remain ambiguous even if the broader query drops one.
+            if (not result[0] and name not in result[2] and len(name) >= 6
+                    and name.endswith(("机场", "航站楼", "火车站", "高铁站"))):
+                other = await self._get("v5/place/text", {
+                    "keywords": name, "city_limit": "false", "page_size": 10,
+                })
+                rows = other.get("pois") or []
+                match = map_candidates(rows, name, "")
+                if match[0]:
+                    candidate = next(r for r in rows if isinstance(r, dict) and r.get("id") == match[0])
+                    if regional or self._near_city(candidate, match[1], city, local):
+                        result = match
+                elif match[2]:
+                    result = match
+            self.hubs[key] = result
+        return self.hubs[key]
+
+    def _near_city(self, candidate, location, city, local):
+        """Use independent city evidence, never the requested hub's own rough geocode."""
+        region = city.removesuffix("市")
+        points = [(p.longitude, p.latitude) for (label, area), p in self.anchors.items()
+                  if p and area.removesuffix("市") == region and label != candidate["name"]
+                  and (label.removesuffix("市") == region or (label, area) in self.checked_anchors)]
+        provinces = set()
+        province_codes = set()
+        for row in [*local, *self.poi_cache.values()]:
+            if not isinstance(row, dict) or _text(row.get("cityname")).removesuffix("市") != region:
+                continue
+            if province := _text(row.get("pname")):
+                provinces.add(province)
+            if code := _text(row.get("pcode")) or _text(row.get("adcode")):
+                province_codes.add(code[:2])
+            try:
+                lon, lat = map(float, _text(row.get("location")).split(","))
+            except ValueError:
+                continue
+            if is_domestic(lon, lat):
+                points.append((lon, lat))
+        province = _text(candidate.get("pname"))
+        code = _text(candidate.get("pcode")) or _text(candidate.get("adcode"))
+        if ((province and provinces and provinces != {province})
+                or (code and province_codes and province_codes != {code[:2]})):
+            return False
+        target = (location.longitude, location.latitude)
+        return any(haversine_meters(point, target) <= 120_000 for point in points)
+
     async def anchor(self, name, city):
-        if (name, city) not in self.anchors:
-            self.anchors[name, city] = await self.amap.ageocode(name, city)
-        return self.anchors[name, city]
+        if not is_geocodable(name):
+            return None
+        key = (name, city)
+        if key in self.checked_anchors and key in self.anchors:
+            return self.anchors[key]
+        # The skeleton may have used a city centre or a similar bus stop for rough estimates.
+        # Only a sufficiently specific, matching address can substantiate a final connection.
+        params = {"address": name}
+        if city:
+            params["city"] = city.rsplit("-", 1)[-1].strip()
+        data = await self._get("v3/geocode/geo", params)
+        matches = set()
+        for row in data.get("geocodes") or []:
+            if not isinstance(row, dict) or row.get("level") in ("国家", "省", "市", "区县", "乡镇"):
+                continue
+            if name not in _text(row.get("formatted_address")):
+                continue
+            try:
+                lon, lat = map(float, _text(row.get("location")).split(","))
+            except ValueError:
+                continue
+            if is_domestic(lon, lat):
+                matches.add((lon, lat))
+        result = None
+        if len(matches) == 1:
+            lon, lat = matches.pop()
+            result = Location(longitude=lon, latitude=lat)
+        self.checked_anchors.add(key)
+        self.anchors[key] = result
+        return result
 
     async def __aenter__(self):
         return self
@@ -106,13 +218,24 @@ class DomesticMapClient:
                      attraction.location.longitude, attraction.location.latitude)
         if cache_key not in self.poi_cache:
             params = {"keywords": attraction.name_zh or attraction.name, "show_fields": "business", "page_size": 5}
-            result = await self._get("v5/place/text", {**params, "region": city, "city_limit": "true"})
-            match = match_poi(attraction, result.get("pois") or [], city)
+            match = None
+            if attraction.poi_id and re.fullmatch(r"[A-Za-z0-9]{6,24}", attraction.poi_id):
+                cached = self.hours_cache and await asyncio.to_thread(self.hours_cache.get, attraction.poi_id)
+                if cached and match_poi(attraction, [cached]):
+                    self.poi_cache[cache_key] = cached
+                    return cached
+                detail = await self._get("v5/place/detail", {"id": attraction.poi_id, "show_fields": "business"})
+                match = match_poi(attraction, detail.get("pois") or [])
+            if not match:
+                result = await self._get("v5/place/text", {**params, "region": city, "city_limit": "true"})
+                match = match_poi(attraction, result.get("pois") or [], city)
             if not match:
                 result = await self._get("v5/place/text", {**params, "city_limit": "false"})
                 match = match_poi(attraction, result.get("pois") or [], allow_distant_exact=not attraction.poi_id)
             self.poi_cache[cache_key] = match
             if match and match.get("id"):
+                if self.hours_cache:
+                    await asyncio.to_thread(self.hours_cache.put, match)
                 self.poi_cache[city, cache_key[1], match["id"], *cache_key[3:]] = match
         return self.poi_cache[cache_key]
 
@@ -128,6 +251,8 @@ class DomesticMapClient:
         for poi in result.get("pois") or []:
             if not isinstance(poi, dict):
                 continue
+            if poi.get("name") and SequenceMatcher(None, name, poi["name"]).ratio() < .75:
+                continue
             try:
                 lon, lat = map(float, _text(poi.get("location")).split(","))
             except ValueError:
@@ -137,9 +262,14 @@ class DomesticMapClient:
         return None
 
     async def travel(self, origin: str, destination: str, city: str, transportation: str) -> Optional[int]:
+        leg = await self.travel_leg(origin, destination, city, transportation)
+        return leg[0] if leg else None
+
+    async def travel_leg(self, origin, destination, city, transportation) -> tuple[int, str] | None:
+        """Cache the verified mode with the duration, never on a shared 'last route' field."""
         if re.search(r"混合|mixed|骑行|bicycl", transportation, re.I):
             return None
-        if re.search(r"公交|公共|地铁|transit|public", transportation, re.I):
+        if _TRANSIT.search(transportation):
             mode = "transit"
         elif re.search(r"步行|walk", transportation, re.I):
             mode = "walking"
@@ -150,17 +280,31 @@ class DomesticMapClient:
         cache_key = (origin, destination, city, mode)
         if cache_key not in self.route_cache:
             if mode == "transit":
-                data = await self._get("v3/direction/transit/integrated", {
-                    "origin": origin, "destination": destination, "city": city, "cityd": city,
-                })
-                routes = (data.get("route") or {}).get("transits") or []
+                try:
+                    meters = _distance(origin, destination)
+                except (ValueError, TypeError, AttributeError):
+                    return None
+                routes = None
+                if meters > 500:
+                    data = await self._get("v3/direction/transit/integrated", {
+                        "origin": origin, "destination": destination, "city": city, "cityd": city,
+                    })
+                    routes = (data.get("route") or {}).get("transits")
+                if meters <= 500 or (meters <= 1000 and routes == []):
+                    leg = await self.travel_leg(origin, destination, city, "步行")
+                    self.route_cache[cache_key] = leg
+                    return leg
             else:
                 data = await self._get(f"v3/direction/{mode}", {"origin": origin, "destination": destination})
                 routes = (data.get("route") or {}).get("paths") or []
             try:
-                duration = int(routes[0]["duration"])
-                self.route_cache[cache_key] = math.ceil(duration / 60) if duration >= 0 else None
-            except (IndexError, KeyError, TypeError, ValueError):
+                raw = routes[0]["duration"]
+                if isinstance(raw, bool):
+                    raise ValueError("invalid route duration")
+                duration = int(raw)
+                actual = {"walking": "步行", "transit": "公共交通", "driving": transportation}[mode]
+                self.route_cache[cache_key] = (math.ceil(duration / 60), actual) if duration >= 0 else None
+            except (IndexError, KeyError, TypeError, ValueError, OverflowError):
                 self.route_cache[cache_key] = None
         return self.route_cache[cache_key]
 
@@ -180,19 +324,27 @@ async def _fill_hotel_location(day: DayPlan, city: str, maps: DomesticMapClient)
         hotel.location = location
 
 
-def _coordinates(point):
-    if point and is_domestic(point.longitude, point.latitude):
-        return f"{point.longitude},{point.latitude}"
+def _distance(a, b):
+    points = [tuple(map(float, value.split(","))) for value in (a, b)]
+    if any(len(p) != 2 or not is_domestic(*p) for p in points):
+        raise ValueError("invalid domestic route coordinates")
+    return haversine_meters(*points)
 
 
-async def _endpoint(hotel, name, city, maps):
-    if hotel and _coordinates(hotel.location):
-        return _coordinates(hotel.location)
-    if name and hasattr(maps, "anchor"):
-        try:
-            return _coordinates(await maps.anchor(name, city))
-        except Exception:
-            return None
+def _leg_mode(day, a, b, *, internal=False):
+    mode = day.requested_transport or day.transportation
+    if re.search(r"自驾|驾车|开车|取车|租车|driv|car", mode, re.I):
+        if internal and _distance(a, b) <= 1200 and re.search("步行|步道|徒步|园内|景区内", day.transportation):
+            return "步行"
+        return "自驾"
+    return mode
+
+
+def _trusted_point(stop):
+    # Only accept a coordinate tied to this exact map record, never a bare LLM location.
+    if stop.poi_id and any(s.kind == "amap" and s.url == f"https://www.amap.com/detail/{stop.poi_id}"
+                           for s in stop.sources):
+        return _coordinates(stop.location)
 
 
 async def check_day(day: DayPlan, city: str, maps: DomesticMapClient, *,
@@ -217,6 +369,7 @@ async def check_day(day: DayPlan, city: str, maps: DomesticMapClient, *,
         hours = attraction.opening_hours = OpeningHoursInfo(fetched_at=checked.schedule_checked_at)
         if poi:
             business = poi.get("business") if isinstance(poi.get("business"), dict) else {}
+            hours.fetched_at = poi.get("_hours_fetched") or checked.schedule_checked_at
             hours.weekly_text = _text(business.get("opentime_week"))
             hours.today_text = _text(business.get("opentime_today"))
             hours.status = "available" if hours.weekly_text or hours.today_text else "unknown"
@@ -225,42 +378,112 @@ async def check_day(day: DayPlan, city: str, maps: DomesticMapClient, *,
                 attraction.sources = [s for s in attraction.sources if s.kind != "amap"]
                 attraction.sources.append(SourceReference(
                     kind="amap", title=f"高德地图 · {poi['name']}",
-                    url=f"https://www.amap.com/detail/{attraction.poi_id}", fetched_at=checked.schedule_checked_at,
+                    url=f"https://www.amap.com/detail/{attraction.poi_id}", fetched_at=hours.fetched_at,
                 ))
 
-    start_hotel = previous.hotel if previous else None
-    end_hotel = checked.hotel
-    if start_hotel and day.start_anchor and day.start_anchor not in (previous.overnight_zone, start_hotel.name):
-        start_hotel = None
-    if end_hotel and day.end_anchor and day.end_anchor not in (day.overnight_zone, end_hotel.name):
-        end_hotel = None
-    start_name = day.start_anchor or (previous.overnight_zone if previous else "")
+    previous_zone = previous.overnight_zone if previous else ""
+    start_name = day.start_anchor or previous_zone
     end_name = day.end_anchor or day.overnight_zone
-    origin, destination = await asyncio.gather(
-        _endpoint(start_hotel, start_name, previous.city if previous else city, maps),
-        _endpoint(end_hotel, end_name, city, maps),
+    direct = not pois and bool(day.is_transfer_day or start_name or end_name or checked.hotel
+                               or (previous and previous.hotel))
+    start, end = await asyncio.gather(
+        resolve_endpoint(start_name, (previous.city if previous else "") or city,
+                         previous.hotel if previous else None, previous_zone, maps,
+                         required=day.is_transfer_day or direct, source=day.start_source),
+        resolve_endpoint(end_name, city, checked.hotel, day.overnight_zone, maps, required=direct,
+                         source=day.end_source),
     )
+    origin, destination = _coordinates(start.location), _coordinates(end.location)
 
-    async def leg(a, b):
+    def warn_pending():
+        for ep, side, title in [(start, "origin", "出发"), (end, "destination", "结束")]:
+            if ep.status in {"pending", "conflict"}:
+                reason = {"different_hotel": "与已选酒店不一致", "missing_hotel": "缺少具体酒店坐标",
+                          "choose_hub": "有多个可能的交通入口", "unconfirmed": "需要补充或确认"}.get(ep.reason, "尚未确认")
+                checked.warnings.append(TripWarning(code=f"{side}_unknown",
+                    message=f"{title}地点「{ep.display_name or '待定'}」{reason}，请指定具体地点。"))
+
+    async def leg(a, b, index=None):
         if not a or not b:
             return None
         try:
-            return await maps.travel(a, b, city, day.transportation)
+            unbound = (a == origin and start.role != "hotel") or (b == destination and end.role != "hotel")
+            internal = index is not None and index > 0
+            if (not internal and unbound and not day.is_transfer_day and maps_is_local
+                    and _distance(a, b) > 150_000):
+                checked.warnings.append(TripWarning(code="anchor_unknown", message="接驳端点偏离当日片区，请核实地点。"))
+                return None
+            mode = _leg_mode(day, a, b, internal=internal)
+            if _TRANSIT.search(mode) and hasattr(maps, "travel_leg"):
+                result = await maps.travel_leg(a, b, city, mode)
+                duration, mode = result or (None, "")
+            else:
+                duration = await maps.travel(a, b, city, mode)
+            if suspicious_duration(duration, _distance(a, b), mode, maps_is_local and not day.is_transfer_day):
+                checked.warnings.append(TripWarning(code="duration_outlier_unknown", attraction_index=index,
+                    message=f"路线耗时 {duration} 分钟与路段距离不符，已排除，请核对交通方式和端点。"))
+                return None
+            if duration is not None and index is not None:
+                checked.attractions[index].leg_mode = mode
         except Exception:
-            return None
+            duration = None
+        if duration is None:
+            checked.warnings.append(TripWarning(code="route_duration_unknown", attraction_index=index,
+                message="端点坐标已有，未取得该路段的有效路线耗时。", severity="info"))
+        return duration
 
+    maps_is_local = getattr(maps, "route_mode", None) not in {"regional_loop", "province", "regional"}
     if pois:
-        points = [p["location"] if p else None for p in pois]
+        points = [p["location"] if p else _trusted_point(stop) if i not in flagged else None
+                  for i, (p, stop) in enumerate(zip(pois, checked.attractions))]
+        for i, point in enumerate(points):
+            checked.attractions[i].leg_mode = ""
+            if not point:
+                checked.warnings.append(TripWarning(code="poi_location_unknown", attraction_index=i,
+                    message=f"{checked.attractions[i].name}缺少可核实的路线坐标。", severity="info"))
+        async def connection(ep, point, index):
+            if ep.status == "not_required":
+                return 0
+            stop = checked.attractions[index]
+            # Text alone cannot establish identity. Require the map record and a matching point.
+            at = _coordinates(ep.location)
+            if (point and stop.poi_id and ep.role == "place" and ep.reason in {"map", "unlocated"}
+                    and ep.display_name in (stop.name, stop.name_zh) and (pois[index] or _trusted_point(stop))
+                    and hasattr(maps, "exact_place")):
+                try:
+                    exact_id = await maps.exact_place(ep.display_name, city, at, stop.poi_id, point)
+                except Exception:
+                    exact_id = None
+                if exact_id == stop.poi_id:
+                    lon, lat = map(float, point.split(","))
+                    ep.location, ep.status = Location(longitude=lon, latitude=lat), "verified"
+                    ep.poi_name, ep.poi_id = stop.name, stop.poi_id
+                    ep.reason, ep.travel_status = "same_poi", "not_required"
+                    return 0
+                ep.status, ep.reason, ep.location = "conflict", "ambiguous_place", None
+                return None
+            return await leg(at, point, 0) if index == 0 else await leg(point, at)
+
         first, last, *legs = await asyncio.gather(
-            leg(origin, points[0]) if start_hotel or start_name or day.is_transfer_day else asyncio.sleep(0, result=0),
-            leg(points[-1], destination) if end_hotel or end_name else asyncio.sleep(0, result=0),
-            *(leg(a, b) for a, b in zip(points, points[1:])),
+            connection(start, points[0], 0),
+            connection(end, points[-1], -1),
+            *(leg(a, b, i) for i, (a, b) in enumerate(zip(points, points[1:]), 1)),
         )
     else:
         # 转场日只计算一次完整路段，绝不再叠加骨架估算。
-        first = await leg(origin, destination) if day.is_transfer_day or start_name or end_name else 0
+        omitted = start.reason == end.reason == "outside_scope"
+        first = await leg(origin, destination) if direct and not omitted else 0
         last, legs = 0, []
+    for ep, duration in [(start, first), (end, last if pois else first)]:
+        if ep.travel_status != "not_required" and duration is not None:
+            ep.travel_status = "verified"
+    warn_pending()
+    if (checked.hotel and checked.end_source == "generated" and end.status == "verified"
+            and end.role != "hotel" and _coordinates(checked.hotel.location) != _coordinates(end.location)):
+        checked.warnings.append(TripWarning(code="overnight_link_unknown",
+            message="当日终点与推荐住宿不同，未计入两地之间的接驳。"))
     build_timeline(checked, legs, first, last)
+    checked.timeline.origin, checked.timeline.destination = start, end
     return checked
 
 
@@ -288,7 +511,23 @@ async def check_plan(plan: TripPlan, day_index: Optional[int] = None) -> TripPla
         return await check_days(plan, [day_index] if day_index is not None else range(len(plan.days)), maps)
 
 
-def recalculate_budget(plan: TripPlan) -> None:
+def nightly_estimate(accommodation: str) -> float:
+    """Planning allowances in CNY per room/night, not live rates from a POI search."""
+    if re.search("豪华|高端|奢华|五星", accommodation):
+        return 800
+    if re.search("舒适|四星", accommodation):
+        return 400
+    if re.search("经济|快捷|青旅|青年旅舍", accommodation):
+        return 200
+    return 300  # 特色民宿或未指定档位
+
+
+def recalculate_budget(plan: TripPlan, *, accommodation: str | None = None) -> None:
+    # Only generation supplies a tier. Do not replace a traveler's zero on later edits.
+    if accommodation is not None:
+        for day in plan.days:
+            if day.hotel and not day.hotel.estimated_cost:
+                day.hotel.estimated_cost = day.accommodation_cost or nightly_estimate(accommodation)
     budget = plan.budget.model_copy() if plan.budget else Budget()
     budget.total_attractions = round(sum(a.ticket_price for d in plan.days for a in d.attractions), 2)
     budget.total_hotels = round(sum(d.hotel.estimated_cost if d.hotel else d.accommodation_cost for d in plan.days), 2)

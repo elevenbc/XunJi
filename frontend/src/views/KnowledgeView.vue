@@ -7,6 +7,8 @@ import {
 import PageIntro from '@/components/layout/PageIntro.vue'
 import XhsSearchPanel from '@/components/knowledge/XhsSearchPanel.vue'
 import { useKnowledgeStore } from '@/stores/knowledge'
+import { retrieveKnowledge } from '@/services/api'
+import { errorMessage } from '@/services/errors'
 import type { KnowledgePoi } from '@/types'
 import { sourceLink as link } from '@/utils/tripDetails'
 
@@ -23,11 +25,46 @@ const tag = ref('')
 const pois = computed(() => store.cityDetail?.pois ?? [])
 const categories = computed(() => [...new Set(pois.value.map(poi => poi.category).filter(Boolean))])
 const tags = computed(() => [...new Set(pois.value.flatMap(poi => poi.tags))])
-const filtered = computed(() => pois.value.filter(poi =>
+const query = ref('')
+const retrieval = ref<Awaited<ReturnType<typeof retrieveKnowledge>>>()
+const busy = ref(false)
+const searchError = ref('')
+let searchId = 0
+const ranked = computed(() => {
+  if (!retrieval.value) return pois.value
+  const byName = new Map(pois.value.map(p => [p.name, p]))
+  return retrieval.value.results.flatMap(name => byName.get(name) ?? [])
+})
+const filtered = computed(() => ranked.value.filter(poi =>
   (!category.value || poi.category === category.value) && (!tag.value || poi.tags.includes(tag.value))))
 const sourceNames = { xhs: '小红书', amap: '高德地图', note: '导入笔记' }
 
 const refresh = store.refreshCity
+
+function clearSearch() {
+  ++searchId
+  retrieval.value = undefined
+  busy.value = false
+  searchError.value = ''
+}
+
+async function searchLocal() {
+  if (!query.value.trim() || busy.value) return
+  const id = ++searchId
+  busy.value = true
+  searchError.value = ''
+  try {
+    const data = await retrieveKnowledge(store.selectedCity, query.value.trim())
+    if (searchId === id) {
+      retrieval.value = data
+      category.value = tag.value = ''
+    }
+  } catch (err) {
+    if (searchId === id) searchError.value = errorMessage(err, '本地检索失败，请重试')
+  } finally {
+    if (searchId === id) busy.value = false
+  }
+}
 
 async function submit() {
   result.value = ''
@@ -45,7 +82,8 @@ function remove(poi: KnowledgePoi) {
   if (confirm(`确定删除「${poi.name}」及其顺路组合？原始笔记将保留。`)) store.removePoi(poi.poi_key)
 }
 
-watch(pois, () => { category.value = tag.value = '' })
+watch(query, clearSearch, { flush: 'sync' })
+watch(pois, () => { category.value = tag.value = query.value = ''; clearSearch() })
 onMounted(refresh)
 </script>
 
@@ -114,6 +152,23 @@ onMounted(refresh)
         <p>{{ store.loadingDetail || store.loadingCities ? '正在读取知识库…' : '导入攻略或选择城市，查看景点和路线' }}</p>
       </div>
       <template v-else-if="tab === 0">
+        <form class="mt-4 flex items-center gap-2" @submit.prevent="searchLocal">
+          <input v-model="query" type="search" class="field min-w-0 flex-1" maxlength="1000"
+            aria-label="搜索本地景点" :placeholder="'在' + store.selectedCity + '找景点，例如「带孩子了解史前生物」'" />
+          <button class="primary shrink-0" :disabled="busy || !query.trim()">
+            <Search :size="15" />{{ busy ? '检索中…' : '搜本地' }}
+          </button>
+        </form>
+        <p v-if="searchError" role="alert" class="warning mt-2">{{ searchError }}</p>
+        <div v-if="retrieval" role="status" class="mt-3 space-y-1 text-[13px]">
+          <p class="flex flex-wrap items-center gap-2">
+            <span class="badge">{{ retrieval.mode === 'bm25+qwen' ? 'Qwen3 + BM25' :
+              retrieval.mode === 'bm25+bge' ? 'BGE + BM25' : '关键词检索' }}</span>
+            <span v-if="retrieval.fallback">向量服务暂不可用，已切换到关键词检索</span>
+            <button class="accent ml-auto underline" @click="query = ''">查看全部</button>
+          </p>
+          <p v-if="retrieval.neighbors.length" class="muted">顺路备选（待核验车程） · {{ retrieval.neighbors.join('、') }}</p>
+        </div>
         <div class="my-4 flex items-center gap-2">
           <select v-model="category" class="field max-w-36" aria-label="景点分类">
             <option value="">全部分类</option><option v-for="value in categories" :key="value">{{ value }}</option>

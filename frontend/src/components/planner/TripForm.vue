@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import dayjs from 'dayjs'
 import {
   MapPin, Minus, Plus, X, TrainFront, BedDouble, Sparkles, CalendarDays, ArrowRight, ChevronDown,
@@ -38,6 +38,27 @@ const accommodation = ref(hotels[0])
 const preferences = ref<string[]>([])
 const extra = ref('')
 const compareRoutes = ref(false)
+const accessMode = ref<'full' | 'visits'>('full')
+const access = ref({ origin: '', destination: '' })
+const firstArrival = ref('')
+const sides = ['origin', 'destination'] as const
+watch(() => destinations.value[0]?.city, () => { access.value.origin = '' })
+watch(() => destinations.value[destinations.value.length - 1]?.city, () => { access.value.destination = '' })
+const hubs: Record<string, string[]> = {
+  北京: ['北京南站', '北京西站', '北京首都国际机场', '北京大兴国际机场'],
+  上海: ['上海虹桥站', '上海站', '上海浦东国际机场', '上海虹桥国际机场'],
+  成都: ['成都东站', '成都天府国际机场', '成都双流国际机场'],
+  杭州: ['杭州东站', '杭州萧山国际机场'],
+  西安: ['西安北站', '西安咸阳国际机场'],
+  重庆: ['重庆北站', '重庆江北国际机场'],
+  新疆: ['乌鲁木齐站', '乌鲁木齐站北广场', '乌鲁木齐天山国际机场'],
+  云南: ['昆明南站', '昆明长水国际机场', '西双版纳嘎洒国际机场'],
+  广西: ['南宁东站', '南宁吴圩国际机场'],
+}
+function suggestions(side: typeof sides[number]) {
+  const city = destinations.value[side === 'origin' ? 0 : destinations.value.length - 1]?.city
+  return hubs[city?.trim().replace(/[市省]$/, '')] || []
+}
 
 function addCity() {
   if (total.value >= 30) return
@@ -76,6 +97,9 @@ function togglePreference(item: string) {
 
 function submit() {
   emit('generate', {
+    access: accessMode.value === 'visits' ? { mode: 'visits' } : { mode: 'full', ...access.value },
+    flexible_start: !firstArrival.value,
+    ...(firstArrival.value ? { first_arrival: firstArrival.value } : {}),
     ...(compareRoutes.value ? { compare_routes: true } : {}),
     scope: regional.value ? 'province' : 'auto',
     route_mode: regional.value ? 'regional_loop' : multi.value ? 'strict_stays' : 'auto',
@@ -164,7 +188,31 @@ function submit() {
       </label>
     </div>
     <details class="rounded-lg border bg-(--canvas) p-3 text-[13px]">
+      <summary class="cursor-pointer font-medium">首末日接驳 · {{ accessMode === 'visits' ? '仅游览范围' : '选填' }}</summary>
+      <div class="my-3 flex flex-wrap gap-4">
+        <label><input v-model="accessMode" type="radio" value="full" /> 含往返接驳</label>
+        <label><input v-model="accessMode" type="radio" value="visits" /> 从首个景点到最后一个景点</label>
+      </div>
+      <template v-if="accessMode === 'full'">
+        <p class="muted">可先留空，待车票或航班确定后在行程中补选。已填写的地点优先于备注。</p>
+        <div v-for="side in sides" :key="side" class="mt-3">
+          <label>{{ side === 'origin' ? '首日出发点' : '末日返程点' }}
+            <input v-model.trim="access[side]" class="field" maxlength="160" placeholder="具体车站、机场、酒店或地址" />
+          </label>
+          <div class="mt-1 flex flex-wrap gap-1">
+            <button v-for="name in suggestions(side)" :key="name" type="button" class="chip px-2 py-1"
+              :aria-pressed="access[side] === name" @click="access[side] = access[side] === name ? '' : name">{{ name }}</button>
+          </div>
+        </div>
+      </template>
+      <p v-else class="muted">不计首个景点前及最后一个景点后的交通，仍核对途中住宿接驳。</p>
+    </details>
+    <details class="rounded-lg border bg-(--canvas) p-3 text-[13px]">
       <summary class="cursor-pointer font-medium">时间与休息偏好 · 选填</summary>
+      <label class="mt-3 block">固定每日首站抵达时间
+        <input v-model="firstArrival" type="time" class="field" />
+      </label>
+      <p class="muted mt-1">留空时默认 09:00，可按开门时间延后至多 90 分钟。保留已锁定的时间与预约。</p>
       <div class="mt-3 grid grid-cols-2 gap-3">
         <label>每餐预留（分钟）
           <input v-model.number="mealMinutes" class="field" type="number" min="0" max="180" required />

@@ -128,6 +128,29 @@ class AnthropicLLM(_LLM):
 class DirectOpenAILLM(_LLM):
     provider = "openai-compatible"
 
+    @staticmethod
+    def _strip_rejected_option(params, exc):
+        """Retry at most once, retaining JSON mode when only thinking was rejected."""
+        message = str(exc).lower()
+        bad_request = isinstance(exc, BadRequestError) or getattr(exc, "status_code", None) == 400
+        unsupported = any(word in message for word in (
+            "unsupported", "not supported", "does not support", "unknown", "unexpected",
+            "unrecognized", "invalid", "not permitted", "不支持",
+        ))
+        if not (bad_request or unsupported):
+            return False
+        if "response_format" in message and "response_format" in params:
+            key = "response_format"
+        elif "extra_body" in params and (bad_request or "thinking" in message or "extra_body" in message):
+            key = "extra_body"
+        elif bad_request and "response_format" in params:
+            key = "response_format"
+        else:
+            return False
+        params.pop(key)
+        logger.warning("Provider rejected {}, retrying without it", key)
+        return True
+
     def invoke_with_meta(self, messages, **kwargs) -> LLMResponse:
         kwargs.setdefault("model", self.model)
         kwargs.setdefault("temperature", 0.7)
@@ -136,18 +159,10 @@ class DirectOpenAILLM(_LLM):
         try:
             response = create(messages=messages, **kwargs)
         except Exception as exc:
-            if "response_format" not in kwargs or not self._format_rejected(exc):
+            if not self._strip_rejected_option(kwargs, exc):
                 raise
-            kwargs.pop("response_format")
             response = create(messages=messages, **kwargs)
         return self._response(response, started, kwargs["model"])
-
-    @staticmethod
-    def _format_rejected(exc):
-        message = str(exc).lower()
-        return isinstance(exc, BadRequestError) or ("response_format" in message and any(
-            word in message for word in ("unsupported", "not supported", "unknown", "unexpected", "invalid")
-        ))
 
     async def ainvoke(self, messages, *, temperature=0.7, max_tokens=None, timeout=None,
                       response_format=None, **kwargs) -> LLMResponse:
@@ -165,10 +180,8 @@ class DirectOpenAILLM(_LLM):
         try:
             response = await create(**params)
         except Exception as exc:
-            if response_format is None or not self._format_rejected(exc):
+            if not self._strip_rejected_option(params, exc):
                 raise
-            logger.warning("Provider rejected response_format, retrying without it")
-            params.pop("response_format")
             response = await create(**params)
 
         return self._response(response, started, params["model"])

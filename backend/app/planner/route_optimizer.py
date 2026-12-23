@@ -4,6 +4,7 @@ import re
 from functools import cache, lru_cache
 from itertools import combinations, groupby, pairwise
 
+from .visit_constraints import bind_preferences, precedence, timed
 from ..models.schemas import Attraction, DayPlan, Location, TripPlan
 from ..services.geo import haversine_meters, is_domestic
 
@@ -63,7 +64,7 @@ def _length(route, distances):
     return sum(distances[i][j] for i, j in pairwise(route))
 
 
-def _exact(route, movable, distances):
+def _exact(route, movable, distances, required=None):
     """Search every feasible permutation, sharing identical suffixes."""
     free = set(movable)
 
@@ -74,13 +75,18 @@ def _exact(route, movable, distances):
         options = remaining if index in free else (route[index],)
         best = None
         for i, stop in enumerate(options):
+            if required and any(k in remaining or (k not in free and k >= index)
+                                for k in required.get(stop, ())):
+                continue
             rest = remaining[:i] + remaining[i + 1:] if index in free else remaining
             cost, tail = search(index + 1, stop, rest)
+            if tail is None:
+                continue
             if previous is not None:
                 cost += distances[previous][stop]
             if best is None or cost < best[0]:
                 best = cost, (stop,) + tail
-        return best
+        return best or (float('inf'), None)
 
     return search(0, None, tuple(movable))[1]
 
@@ -125,9 +131,32 @@ def optimize_day_order(day: DayPlan, *, min_saving_km: float = 0.3,
     distances = _distances(_path(result, start_anchor, end_anchor or _hotel(result)))
     route = list(range(len(distances)))
     search = _exact if len(movable) <= 8 else _heuristic
-    best = search(route, movable, distances)
+    required = precedence(result, slots, offset)
+
+    def valid(order):
+        index = {s: i for i, s in enumerate(order)}
+        return all(index[a] < index[b] for b, deps in required.items() for a in deps)
+
+    if search is _exact:
+        best = search(route, movable, distances, required)
+    else:
+        best = search(route, movable, distances)
+        if required and not valid(best):
+            # Stable topological order of the free slots. Locked stops keep their index.
+            pending = [best[i] for i in movable]
+            best = route.copy()
+            for i in movable:
+                choice = next((s for s in pending if not required.get(s, set()).intersection(pending)), None)
+                if choice is None:
+                    return result, False
+                best[i] = choice
+                pending.remove(choice)
+    if not best or not valid(best):
+        return result, False
     saved_m = round(_length(route, distances)) - round(_length(best, distances))
-    if saved_m <= 0 or saved_m / 1000 < min_saving_km:
+    mandatory = any(s.follows or timed(s.visit_window)
+                    or s.opening_hours.status == "available" for s in stops)
+    if (valid(route) or not mandatory) and (saved_m <= 0 or saved_m / 1000 < min_saving_km):
         return result, False
     for i in movable:
         result.attractions[slots[i - offset]] = stops[best[i] - offset]
@@ -261,10 +290,13 @@ def _allow_cluster(plan: TripPlan, days: list[DayPlan]) -> bool:
 def optimize_plan_routes(plan: TripPlan, *, min_saving_km: float = 0.3) -> tuple[TripPlan, dict]:
     # optimize_day_order deep-copies each day, so only copy the other fields here.
     result = plan.model_copy(update={"days": []}).model_copy(deep=True)
+    plan = plan.model_copy(deep=True)
+    bind_preferences(plan)
     before = compute_plan_distance_km(plan)
 
     def eligible_city(day):
-        if day.day_type != "sightseeing" or day.is_transfer_day or any(a.locked for a in day.attractions):
+        if day.day_type != "sightseeing" or day.is_transfer_day or any(
+                a.locked or a.visit_window or a.follows for a in day.attractions):
             return None
         if not day.city and len(plan.cities) > 1:
             return None

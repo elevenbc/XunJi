@@ -321,12 +321,12 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_and_failed_lookups_and_timeout_retry(self):
         self.maps.aget_weather.side_effect = httpx.ReadTimeout("weather timeout")
         self.llm.ainvoke.side_effect = [TimeoutError(), self.llm.ainvoke.return_value]
-        with patch.dict(os.environ, {"TRIP_PLANNER_TIMEOUT": "12"}):
+        with patch.dict(os.environ, {"TRIP_PLANNER_TIMEOUT": "90"}):
             plan = await self.planner.plan_trip(request("北京"))
         self.assertEqual((plan.cities, plan.days[0].city), (["北京"], "北京"))
         self.assertEqual(self.llm.ainvoke.await_count, 2)
         for call in self.llm.ainvoke.await_args_list:
-            self.assertEqual(call.kwargs["timeout"], 12)
+            self.assertEqual(call.kwargs["timeout"], 90)
             self.assertIn("暂无天气预报", call.args[0][1]["content"])
             self.assertIn("暂无酒店查询结果", call.args[0][1]["content"])
         self.assertCountEqual(self.planner.last_metrics.fallbacks, ["weather:北京", "hotels:北京", "timeout_retry"])
@@ -350,10 +350,10 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
             return LLMResponse(response("北京"))
 
         self.llm.ainvoke.side_effect = slow_first
-        with patch.dict(os.environ, {"TRIP_PLANNER_TIMEOUT": "0.1"}):
+        with patch.dict(os.environ, {"TRIP_PLANNER_TIMEOUT": "0.1"}), self.assertRaises(TimeoutError):
             await asyncio.wait_for(self.planner.plan_trip(request("北京")), 3)
         self.assertTrue(cancelled.is_set())
-        self.assertEqual(self.llm.ainvoke.await_count, 2)
+        self.llm.ainvoke.assert_awaited_once()
         self.llm.ainvoke.reset_mock()
         self.llm.ainvoke.side_effect = ValueError("invalid request")
         with self.assertRaisesRegex(ValueError, "invalid request"):

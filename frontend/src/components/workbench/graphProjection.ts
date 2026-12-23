@@ -24,6 +24,13 @@ function anchor(label?: string | null, stay?: DayPlan) {
 
 function endpoints(plan: TripPlan, i: number) {
   const day = plan.days[i]
+  const timeline = !day.schedule_stale ? day.timeline : null
+  if (timeline?.origin && timeline.destination) {
+    const resolved = (ep: typeof timeline.origin) => ({
+      name: ep?.poi_name || ep?.display_name, independent: ep?.reason !== 'selected_hotel',
+    })
+    return { from: resolved(timeline.origin), to: resolved(timeline.destination) }
+  }
   return {
     from: anchor(day.start_anchor, plan.days[i - 1]),
     to: anchor(day.end_anchor, day),

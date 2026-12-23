@@ -5,6 +5,7 @@ import { updateDayGraph } from './dayGraph'
 
 export type DayEdit =
   | { type: 'start'; value: string }
+  | { type: 'endpoints'; start: string; end: string }
   | { type: 'lock' | 'delete'; index: number }
   | { type: 'move'; index: number; to: number }
   | { type: 'duration' | 'price'; index: number; value: number }
@@ -34,10 +35,11 @@ function updateBudget(plan: TripPlan, type: DayEdit['type']) {
     budget.total_transportation, budget.total_inter_city_transport])
 }
 
-function invalidateSchedule(day: DayPlan, order: number[], changedRoute: boolean, corrected?: number) {
+function invalidateSchedule(day: DayPlan, order: number[], changedRoute: boolean, corrected?: number, keepWait = false) {
   day.schedule_stale = true
   day.timeline = null
-  day.wait_before = {}
+  // Changing only the external legs leaves first arrival and all visits unchanged.
+  if (!keepWait) day.wait_before = {}
   day.warnings = (day.warnings ?? []).flatMap(w => {
     if (w.code !== 'location_outlier' || w.attraction_index == null) return []
     const index = order.indexOf(w.attraction_index)
@@ -75,6 +77,22 @@ export function editDay(trip: ReturnType<typeof useTripStore>, edit: DayEdit) {
   if (edit.type === 'start') {
     if (!edit.value || edit.value === (day.start_time || '09:00')) return
     day.start_time = edit.value
+    day.flexible_start = false
+    timing = true
+  } else if (edit.type === 'endpoints') {
+    const start = edit.start.trim(), end = edit.end.trim()
+    const changedStart = !!start && (day.start_source === 'pending' || start !== day.start_anchor)
+    const changedEnd = !!end && (day.end_source === 'pending' || end !== day.end_anchor)
+    if (!changedStart && !changedEnd) return
+    if (changedStart) {
+      day.start_anchor = start
+      day.start_source = 'edited'
+    }
+    if (changedEnd) {
+      day.end_anchor = end
+      day.end_source = 'edited'
+    }
+    day.transfer_info = ''
     timing = true
   } else if (edit.type === 'update-hotel') {
     if (!money(edit.hotel?.estimated_cost) || !money(edit.accommodation_cost)) return
@@ -181,7 +199,8 @@ export function editDay(trip: ReturnType<typeof useTripStore>, edit: DayEdit) {
     graph = clonePlan(graph ?? { nodes: [], edges: [], categories: [] })
     for (const i of affected) {
       const mapping = i === dayIndex ? order : plan.days[i].attractions.map((_, slot) => slot)
-      if (timing || route) invalidateSchedule(plan.days[i], mapping, route, i === dayIndex ? corrected : undefined)
+      if (timing || route) invalidateSchedule(plan.days[i], mapping, route,
+        i === dayIndex ? corrected : undefined, edit.type === 'endpoints')
       updateDayGraph(graph, plan, i, mapping)
     }
   }

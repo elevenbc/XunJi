@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from ..models.schemas import TripPlan
 from ..services.geo import is_domestic
+from .experience import ACTIVITIES, gaps, positive
 from .assembler import candidate_stop, in_area
 from .candidates import classify_poi_role, normalize_poi_name
 from .response_parser import validate_plan_invariants
@@ -36,7 +37,7 @@ def _excluded(text, brief):
     for word in brief.exclusions:
         pattern = "购物|商场|百货|商城" if word == "购物" else re.escape(word)
         for match in re.finditer(pattern, text):
-            if not re.search(r"(?:避免|避开|不去|不安排|不参加|不建议|不要|不|取消|跳过|无需|禁止)$", text[:match.start()]):
+            if not re.search(r"(?:避免|避开|不去|不安排|不参加|不建议|不要|不|取消|跳过|无需|禁止|排除|不再)(?:绕行|经过|途经|前往|去往|到访|游览|去|到|进入|安排)?\s*$", text[:match.start()]):
                 return word
 
 
@@ -77,6 +78,19 @@ def check_plan_violations(plan, request, brief, skeleton, registry) -> list[Plan
                 args.update(day_indices=[first, i], repairable=not (locked and stop.locked))
                 issues.append(PlanViolation(code="DUPLICATE_STOP", message=f"{stop.name}重复游览", **args))
             seen.setdefault(key, (i, stop.locked))
+        names = [s.name for s in day.attractions]
+        for parent in names:
+            if any(n.startswith((parent + "-", parent + "·")) for n in names):
+                issues.append(PlanViolation(code="PARENT_CHILD", severity="warning", repairable=False,
+                                            day_indices=[i], message=f"{parent}和内部景点均已列出，请核对游览时长是否重复。"))
+    for label in gaps(plan, request.free_text_input or ""):
+        pattern = ACTIVITIES[label][1]
+        options = [c.candidate_id for c in registry.by_id.values()
+                   if c.role == "attraction" and c.location and c.sources and not _excluded(c.name, brief)
+                   and positive(c.name + " " + c.experience, pattern)]
+        if options:
+            issues.append(PlanViolation(code="ACTIVITY_GAP", candidate_ids=options,
+                                        message=f"请核实并落实{label}，仅在片区合适时使用候选。"))
     reasons = (plan.planning_brief or {}).get("tradeoffs") or []
     if skeleton:
         reasons = [*reasons, *skeleton.tradeoffs]
@@ -163,12 +177,14 @@ def apply_patches(plan: TripPlan, payload, request, brief, skeleton, registry) -
             index = matches[0]
             old = _item(stops[index], day, registry)
             if not any(not v.candidate_ids or (old and old.candidate_id in v.candidate_ids)
-                       or v.code == "UNADDRESSED_FOCUS" for v in reasons):
+                       or v.code in ("UNADDRESSED_FOCUS", "ACTIVITY_GAP") for v in reasons):
                 return plan
             stops.pop(index)
         elif patch.old_name_or_id or len(stops) >= 20:
             return plan
         if patch.operation == "remove_stop":
+            if patch.reason_code == "ACTIVITY_GAP":
+                return plan
             if patch.new_candidate_id or any(a.locked for a in stops[index:]):
                 return plan
             continue
@@ -177,14 +193,20 @@ def apply_patches(plan: TripPlan, payload, request, brief, skeleton, registry) -
                 or (new.zones and not in_area(new, day.zone or day.city, day.city))
                 or any(_key(a) == _key(new) for d in trial.days for a in d.attractions)):
             return plan
-        if patch.reason_code == "UNADDRESSED_FOCUS" and not any(new.candidate_id in v.candidate_ids for v in reasons):
+        if patch.reason_code in ("UNADDRESSED_FOCUS", "ACTIVITY_GAP") and not any(new.candidate_id in v.candidate_ids for v in reasons):
             return plan
-        stops.insert(index, candidate_stop(new))
+        replacement = candidate_stop(new)
+        if patch.reason_code == "ACTIVITY_GAP" and new.experience:
+            replacement.description = f"攻略摘录：{new.experience}。请核实现场体验安排。"
+        stops.insert(index, replacement)
     # An explanation in the prose must never count as preserving an actual must-see stop.
     def covered(value):
         return {goal for goal in brief.priority_spots for day in value.days for a in day.attractions
                 if goal in a.name or goal in a.name_zh}
 
+    text = request.free_text_input or ""
+    if set(gaps(trial, text)) - set(gaps(plan, text)):
+        return plan
     if covered(plan) - covered(trial):
         return plan
     after = errors(trial)

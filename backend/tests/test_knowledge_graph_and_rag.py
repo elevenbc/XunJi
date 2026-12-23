@@ -150,7 +150,7 @@ class RetrievalTests(IsolatedGraphCase):
     def test_preference_and_free_text_boost(self):
         self.poi("北海")
         self.poi("北海")
-        self.poi("老街", tags=["美食"], category="街区", zone="西城", summary="胡同漫步")
+        self.poi("老街", tags=["美食"], category="街区", zone="西城", summary="胡同漫步", sources=[SOURCE])
         self.assertEqual(self.retrieve(top_k_pois=1).selected_pois[0]["name"], "北海")
         for kwargs in ({"preferences": ["美食"]}, {"preferences": ["街区"]}, {"free_text": "西城"},
                        {"free_text": "想在老街走走"}, {"preferences": ["胡同"]}):
@@ -172,18 +172,20 @@ class RetrievalTests(IsolatedGraphCase):
                 self.assertIn("室内", context.weather_guidance)
                 self.assertIn(context.weather_guidance, context.prompt_text)
 
-    def test_expansion_beats_an_unconnected_higher_ranked_poi(self):
+    def test_expansion_keeps_the_higher_ranked_poi_and_deduplicates_edges(self):
         a, b = self.paired()
+        self.poi("景山", sources=[SOURCE])
         # The two preference matches lift this isolated candidate above 景山.
-        self.poi("古街", tags=["建筑", "胡同"])
+        self.poi("古街", tags=["建筑", "胡同"], sources=[SOURCE])
         options = dict(preferences=["历史", "建筑", "胡同"])
-        self.assertEqual([p["name"] for p in self.retrieve(**options).selected_pois], ["故宫", "古街", "景山"])
+        self.assertEqual([p["name"] for p in self.retrieve(**options).selected_pois], ["古街", "故宫", "景山"])
         context = self.retrieve(**options, top_k_pois=2)
-        self.assertEqual([p["poi_key"] for p in context.selected_pois], [a, b])
+        self.assertEqual([p["name"] for p in context.selected_pois], ["古街", "故宫"])
+        self.assertEqual([p["poi_key"] for p in context.nearby_pois], [b])
         self.assertEqual(context.zone_clusters, {"东城": ["故宫", "景山"]})
-        self.assertEqual([r["relation"] for r in context.paired_routes], ["PAIRED_WITH", "NEAR_BY"])
-        self.assertEqual(context.paired_routes[1]["distance_km"], 1.11)
-        for text in ("高频顺路组合", "顺路推荐×3", "片区分布", "东城", "错开高峰", "提前七天预约"):
+        self.assertEqual([r["relation"] for r in context.paired_routes], ["PAIRED_WITH"])
+        self.assertEqual(context.paired_routes[0]["distance_km"], 1.11)
+        for text in ("顺路备选", "共现×3", "片区分布", "东城", "错开高峰", "提前七天预约"):
             self.assertIn(text, context.prompt_text)
         self.assertEqual(context, self.retrieve(**options, top_k_pois=2))
 
@@ -219,7 +221,7 @@ class PlannerGraphTests(IsolatedGraphCase, unittest.IsolatedAsyncioTestCase):
         planner = DomesticTripPlanner(self.llm, self.maps, knowledge_repository=self.repo)
         result = await planner.plan_trip(self.request)
         self.assertIs(self.collect.call_args.kwargs["repository"], self.repo)
-        for phrase in ("【城市知识图谱推荐子图与顺路组合】", "顺路推荐×3", "提前七天预约", "天气适配建议"):
+        for phrase in ("【城市知识图谱推荐子图与顺路组合】", "共现×3", "提前七天预约", "天气适配建议"):
             self.assertIn(phrase, self.prompt())
         self.assertIn("graph_rag", planner.last_metrics.stage_ms)
         self.assertEqual(planner.last_metrics.graph_rag_hits, {"北京": 2})

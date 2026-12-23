@@ -10,7 +10,7 @@ from ..models.schemas import TripPlan, TripRequest, TripWarning
 from ..services.domestic_trip_service import check_days, recalculate_budget
 from ..services.decisions import ensure_visits, record_structure
 from ..services.geo import haversine_meters
-from ..services.timeline import TIME_CONFLICTS, clock, is_unknown, minutes, windows_for
+from ..services.timeline import TIME_CONFLICTS, clock, is_unknown, minutes, schedule_for, windows_for
 from .candidates import CandidateRegistry
 from .assembler import add_tradeoffs, assemble_trip_plan
 from .critic import apply_patches, check_plan_violations, critic_messages, quick_repair
@@ -74,6 +74,55 @@ def identity(stop):
     return stop.poi_id or stop.name
 
 
+def time_locked(stop):
+    # A reminder to reserve is not evidence of a booked time slot.
+    return stop.locked or (stop.visit_window is not None and stop.visit_window.explicit)
+
+
+def can_delay(day):
+    """Only move the generated default, before any waits have been committed."""
+    return (day.flexible_start and day.start_time == "09:00" and not day.wait_before
+            and bool(day.attractions) and not any(map(time_locked, day.attractions)))
+
+
+def description_start(day, slot):
+    """Suggest one first arrival. The full timeline decides whether it works."""
+    if not can_delay(day):
+        return None
+    stops = day.attractions
+    stop = stops[slot]
+    window = stop.visit_window
+    if not window or not stop.estimated_arrival or len(stop.estimated_arrival) != 5:
+        return None
+    arrival = minutes(stop.estimated_arrival)
+    if slot:
+        # Use the measured itinerary including meals. Never extrapolate a missing leg.
+        if (slot != len(stops) - 1 or window.earliest < 16 * 60 or arrival >= window.earliest
+                or any(w.code in {"busy_day", "day_limit"} for w in day.warnings)):
+            return None
+        start = minutes(day.start_time) + window.earliest - arrival
+        return clock(start) if start <= 12 * 60 else None
+
+    periods, cutoff = schedule_for(day, 0)
+    if window.latest < arrival:
+        if stop.opening_hours.status != "available" or not periods:
+            return None
+        earliest = max(7 * 60 + 30, window.earliest)
+    elif all(s.visit_window and s.visit_window.earliest >= 12 * 60 for s in stops):
+        earliest = window.earliest
+        if periods is None:
+            # A suggested time is still unverified. check_days retains hours_unknown.
+            return clock(earliest)
+    else:
+        return None
+    for opening, closing in periods:
+        start = max(earliest, opening)
+        if (start <= window.latest and start + stop.visit_duration <= closing
+                and (cutoff is None or start <= cutoff)):
+            return clock(start)
+    return None
+
+
 def inspect_plan(state: PlanningState, plan: TripPlan) -> list[Issue]:
     issues = []
     for i, day in enumerate(plan.days):
@@ -87,6 +136,12 @@ def inspect_plan(state: PlanningState, plan: TripPlan) -> list[Issue]:
             j = warning.attraction_index
             name = identity(day.attractions[j]) if j is not None and 0 <= j < len(day.attractions) else ""
             issues.append(Issue(warning.code, i, j, name, status, warning.message))
+    days = {stop.visit_id: i for i, d in enumerate(plan.days) for stop in d.attractions}
+    for i, day in enumerate(plan.days):
+        for j, stop in enumerate(day.attractions):
+            if any(days.get(key, i) > i for key in stop.follows):
+                issues.append(Issue("visit_order", i, j, identity(stop), "FAIL_HARD",
+                                    f"{stop.name}跨天顺序与用户要求冲突。"))
     if state.request and state.brief and state.registry is not None:
         for v in check_plan_violations(plan, state.request, state.brief, state.skeleton, state.registry):
             if v.severity == "error":
@@ -129,7 +184,8 @@ class Schedule:
                     previous=None):
         with metrics.stage("draft"):
             messages = draft_messages(request, brief, route, registry, weather, graph, memory, previous)
-            raw = await generate(messages, deadline, metrics)
+            limit = min(8192, max(3500, request.travel_days * 1200))
+            raw = await generate(messages, deadline, metrics, max_tokens=limit)
         with metrics.stage("parse"):
             def assemble(text):
                 return assemble_trip_plan(parse_json_object(text), request, brief, route, registry, weather)
@@ -139,15 +195,32 @@ class Schedule:
             except ValueError:
                 return assemble(await repair(raw))
 
-    def propose(self, state, issue, *, preview=False):
+    def propose(self, state, issue, *, preview=False, tried=()):
         i, j = issue.day, issue.slot
         day = state.plan.days[i]
-        if j is None or issue.code not in {"outside_hours", "insufficient_visit_time"}:
+        if j is None:
+            return None
+        # A 10:00 opening and an evening visit can both conflict with 09:00.
+        # Try their intersection before spending a round on the opening alone.
+        if issue.code == "description_time_unknown" or (
+                issue.code in {"outside_hours", "insufficient_visit_time"} and any(
+                    w.code == "description_time_unknown" and w.attraction_index == j for w in day.warnings)):
+            start = description_start(day, j)
+            if start:
+                shift = Proposal(state.version, "description_time_unknown", (i, j), (i, 0), first_arrival=start)
+                if shift not in tried:
+                    return shift
+        if issue.code not in {"outside_hours", "insufficient_visit_time"}:
             return None
         stop = day.attractions[j]
-        if not stop.estimated_arrival or len(stop.estimated_arrival) != 5:
+        if time_locked(stop) or not stop.estimated_arrival or len(stop.estimated_arrival) != 5:
             return None
-        windows = windows_for(day, j) or []
+        windows, cutoff = schedule_for(day, j)
+        if cutoff is not None:
+            windows = [(a, min(b, cutoff + stop.visit_duration)) for a, b in windows]
+        if windows == []:
+            return None
+        windows = windows or []
         arrival = minutes(stop.estimated_arrival)
         if preview and not j:
             # Changing the requested first arrival is a human decision.
@@ -157,21 +230,53 @@ class Schedule:
                 best = min(options, key=lambda t: abs(t-arrival))
                 if 0 < abs(best - arrival) <= 120 and best < 1440:
                     return Proposal(state.version, issue.code, (i, j), (i, j), first_arrival=clock(best))
-        # Prefer a short, explicit wait over moving a visit. Preserve first arrival.
+        delay = None
+        if not preview and not j and issue.code == "outside_hours" and can_delay(day):
+            for start, end in windows:
+                if 0 < start - arrival <= 90 and start + stop.visit_duration <= end and start < 1440:
+                    shift = Proposal(state.version, issue.code, (i, j), (i, j), first_arrival=clock(start))
+                    if shift not in tried:
+                        if start - arrival <= 30 or stop.visit_window or state.attempts:
+                            return shift
+                        delay = shift
+                        break
+        # Preserve a fixed arrival. Consider a verified swap before a long wait.
+        gate_wait = None
         for start, end in windows:
             wait = start - arrival
-            if j and 0 < wait <= 60 and start + stop.visit_duration <= end and j not in day.wait_before:
-                return Proposal(state.version, issue.code, (i, j), (i, j), wait)
-        if stop.locked:
-            return None
-        for k in sorted(range(len(day.attractions)), key=lambda x: abs(x-j)):
-            other = day.attractions[k]
-            if k == j or other.locked or not other.estimated_arrival or len(other.estimated_arrival) != 5:
+            if (0 < wait <= 60 and start + stop.visit_duration <= end and j not in day.wait_before
+                    and (j or issue.code == "outside_hours")):
+                proposal = Proposal(state.version, issue.code, (i, j), (i, j), wait)
+                if proposal not in tried:
+                    if wait <= 30 or state.attempts:
+                        return proposal
+                    gate_wait = proposal
+        options = []
+        for k, other in enumerate(day.attractions):
+            if (k == j or time_locked(other)
+                    or not other.estimated_arrival or len(other.estimated_arrival) != 5):
                 continue
             at = minutes(other.estimated_arrival)
-            if any(a <= at and at + stop.visit_duration <= b for a, b in windows):
-                return Proposal(state.version, issue.code, (i, j), (i, k))
-        return None
+            proposal = Proposal(state.version, issue.code, (i, j), (i, k))
+            if proposal in tried or not any(a <= at and at + stop.visit_duration <= b for a, b in windows):
+                continue
+            order = list(day.attractions)
+            order[k], order[j] = order[j], order[k]
+            positions = {s.visit_id: n for n, s in enumerate(order) if s.visit_id}
+            if any(positions.get(dep, -1) > n for n, s in enumerate(order) for dep in s.follows):
+                continue
+            # Prefer a swap where the displaced visit also fits its provisional slot.
+            # The supervisor recomputes actual legs, meals and both windows before committing.
+            periods, latest = schedule_for(day, k)
+            fits = (periods is None or any(a <= arrival and arrival + other.visit_duration <= b for a, b in periods))
+            if latest is not None and arrival > latest:
+                fits = False
+            if (gate_wait or delay) and (not fits or not periods or any(
+                    w.code in TIME_CONFLICTS and w.attraction_index == n
+                    for n in range(j + 1, len(day.attractions)) for w in day.warnings)):
+                continue
+            options.append(((not fits, abs(k - j), k), proposal))
+        return min(options)[1] if options else delay or gate_wait
 
 
 class Route:
@@ -251,7 +356,7 @@ class Route:
         if j is None or day.is_transfer_day or day.day_type != "sightseeing":
             return None
         stop = day.attractions[j]
-        if (stop.locked and not preview) or state.plan.route_mode == "regional_loop":
+        if stop.reservation_required or (time_locked(stop) and not preview) or state.plan.route_mode == "regional_loop":
             return None
         neighbors = self.neighbors(state.plan, i)
         for k in (neighbors[:1] if preview else neighbors):
@@ -259,7 +364,8 @@ class Route:
             if not preview and day.overnight_zone and other.overnight_zone and day.overnight_zone != other.overnight_zone:
                 continue
             for n, candidate in enumerate(other.attractions):
-                if candidate.locked or not candidate.estimated_arrival or len(candidate.estimated_arrival) != 5:
+                if (time_locked(candidate) or candidate.reservation_required or not candidate.estimated_arrival
+                        or len(candidate.estimated_arrival) != 5):
                     continue
                 test = other.model_copy(update={"attractions": [stop]})
                 at = minutes(candidate.estimated_arrival)
@@ -284,7 +390,7 @@ class Critic:
             metrics.critic_triggered = True
             try:
                 raw = await generate(critic_messages(plan, issues, registry),
-                                     min(deadline-1, perf_counter()+25), metrics, retry=False)
+                                     min(deadline-1, perf_counter()+25), metrics, max_tokens=2048, retry=False)
                 plan = apply_patches(plan, json.loads(raw), request, brief, route, registry)
                 metrics.critic_fixes = len(issues) - len(check())
             except Exception as exc:
@@ -323,6 +429,10 @@ class Critic:
         before, after = (keys(group, "FAIL_HARD") for group in (state.issues, issues))
         unknown, new_unknown = (keys(group, "WARN_UNVERIFIED") for group in (state.issues, issues))
         if after - before or new_unknown - unknown:
+            return False
+        if any(d.start_time != old.start_time and any(w.code == "busy_day" for w in d.warnings)
+               and not any(w.code == "busy_day" for w in old.warnings)
+               for d, old in zip(trial.days, state.plan.days)):
             return False
 
         def load(plan):

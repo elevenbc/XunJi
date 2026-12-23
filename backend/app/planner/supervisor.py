@@ -5,8 +5,9 @@ from loguru import logger
 
 from ..models.schemas import DayTimeline, TripWarning
 from ..services.decisions import ensure_visits, record_repair
-from ..services.timeline import TIME_CONFLICTS
-from .review import Critic, PlanningState, Proposal, Research, Route, Schedule, identity, inspect_plan
+from ..services.timeline import TIME_CONFLICTS, minutes
+from .review import (Critic, PlanningState, Proposal, Research, Route, Schedule, can_delay,
+                     description_start, identity, inspect_plan, time_locked)
 
 
 def fingerprint(plan):
@@ -25,17 +26,25 @@ def _patch(plan, proposal: Proposal, preview):
     left, right = trial.days[i], trial.days[k]
     a, b = left.attractions[j], right.attractions[n]
     if proposal.first_arrival:
-        if not preview or j or proposal.source != proposal.target:
+        if i != k or n != 0:
+            return None
+        if proposal.reason == "description_time_unknown":
+            if proposal.first_arrival != description_start(left, j):
+                return None
+        elif j or (not preview and (not can_delay(left) or proposal.reason != "outside_hours"
+                                    or not 0 < minutes(proposal.first_arrival) - minutes(left.start_time) <= 90)):
             return None
         old = left.start_time
         left.start_time = proposal.first_arrival
-        return trial, f"第{i+1}天抵达「{a.name}」的时间从 {old} 调整到 {left.start_time}"
+        return trial, f"第{i+1}天抵达「{b.name}」的时间从 {old} 调整到 {left.start_time}"
+    if proposal.reason == "description_time_unknown":
+        return None
     if proposal.wait:
         if (i, j) != (k, n) or not 0 < proposal.wait <= 60 or j in left.wait_before:
             return None
         left.wait_before[j] = proposal.wait
         return trial, f"第{i+1}天游览{a.name}前预留 {proposal.wait} 分钟"
-    if b.locked or (a.locked and not preview):
+    if time_locked(b) or (time_locked(a) and not preview):
         return None
     if i != k and k not in Route.neighbors(plan, i):
         return None
@@ -76,6 +85,12 @@ class Supervisor:
                     (s.name, s.poi_id, s.locked) for s in actual.attractions]:
                 return False
         issues = inspect_plan(state, checked)
+        if proposal.reason == "description_time_unknown":
+            i, j = proposal.source
+            if any(w.code in {"busy_day", "day_limit", "previous_day_departure"}
+                   or (w.code == proposal.reason and w.attraction_index == j)
+                   for w in checked.days[i].warnings):
+                return False
         if not self.critic.improves(state, checked, issues):
             return False
         ensure_visits(checked)
@@ -96,13 +111,16 @@ class Supervisor:
         tried = set()
         while state.attempts < 2 and state.remaining > 0.25:
             proposal = None
-            for issue in state.issues:
-                if issue.code not in TIME_CONFLICTS or (preview_day is not None and issue.day != preview_day):
+            # Give hard conflicts first use of the shared two-attempt budget.
+            for issue in sorted(state.issues, key=lambda issue: issue.code not in TIME_CONFLICTS):
+                description = issue.code == "description_time_unknown"
+                if (issue.code not in TIME_CONFLICTS and not description
+                        or preview_day is not None and issue.day != preview_day):
                     continue
                 if any(w.code == "location_outlier" for w in state.plan.days[issue.day].warnings):
                     continue
-                proposal = self.schedule.propose(state, issue, preview=preview_day is not None)
-                if (proposal is None or proposal in tried) and not state.cross_attempts:
+                proposal = self.schedule.propose(state, issue, preview=preview_day is not None, tried=tried)
+                if not description and (proposal is None or proposal in tried) and not state.cross_attempts:
                     proposal = self.route.propose(state, issue, preview=preview_day is not None)
                 if proposal and proposal not in tried:
                     break

@@ -7,7 +7,7 @@ from time import perf_counter
 
 from loguru import logger
 
-from ..services.geo import haversine_meters, is_domestic
+from ..services.geo import haversine_meters, is_domestic, is_geocodable
 from .assembler import area_key
 from .candidates import amap_evidence, classify_poi_role
 
@@ -22,6 +22,8 @@ class MapQueries:
         self.loop = asyncio.get_running_loop()
 
     async def call(self, method, *args, **kwargs):
+        if method == "ageocode" and not is_geocodable(args[0] if args else kwargs.get("address")):
+            return None
         query = getattr(self.service, method, None)
         if not callable(query):
             return None
@@ -120,5 +122,5 @@ async def grounded_recall(skeleton, brief, registry, maps, weather):
                 (anchor.longitude, anchor.latitude), (hit.location.longitude, hit.location.latitude)
             ) > 30000:
                 continue
-            data = dict(amap_evidence(hit, now), role=role, zones=[zone], meal_types=slots)
+            data = dict(amap_evidence(hit, now), role=role, zones=[zone], meal_types=slots, channels=["grounded_map"])
             registry.register_evidence(region, hit.name, data)

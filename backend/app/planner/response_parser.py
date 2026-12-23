@@ -4,6 +4,7 @@ import ast
 import json
 import math
 import operator
+import os
 import re
 from datetime import date, timedelta
 
@@ -161,7 +162,8 @@ def _validate(data, request: TripRequest) -> TripPlan:
         for day in days if isinstance(days, list) else []:
             if not isinstance(day, dict):
                 continue
-            for field in ("timeline", "timing", "wait_before", "warnings", "schedule_checked_at", "schedule_stale"):
+            for field in ("timeline", "timing", "wait_before", "warnings", "schedule_checked_at", "schedule_stale",
+                          "start_source", "end_source", "flexible_start"):
                 day.pop(field, None)
             items = [day.get("hotel")]
             for key in ("attractions", "meals"):
@@ -208,6 +210,15 @@ def parse_json_object(raw_response: str) -> dict:
     raise ValueError("行程 JSON 解析失败，请重试或缩短行程。")
 
 
+def structured_options(llm, max_tokens):
+    options = {"max_tokens": max_tokens}
+    if getattr(llm, "provider", None) != "anthropic":
+        options["response_format"] = {"type": "json_object"}
+        if os.getenv("LLM_ENABLE_THINKING", "").strip().lower() != "true":
+            options["extra_body"] = {"thinking": {"type": "disabled"}}
+    return options
+
+
 async def repair_json_with_llm(llm, broken_json: str, *, timeout=None, on_response=None,
                                request: TripRequest | None = None) -> str:
     messages = [
@@ -218,7 +229,8 @@ async def repair_json_with_llm(llm, broken_json: str, *, timeout=None, on_respon
         messages[0]["content"] += (f"必须从 {request.start_date} 到 {request.end_date} 连续输出 {request.travel_days} 天，"
                                     "按原始行程要求补齐缺失日，day_index 从 0 开始。")
         messages.insert(1, {"role": "user", "content": request.model_dump_json(exclude={"user_id"})})
-    response = await llm.ainvoke(messages, temperature=0, max_tokens=8192, timeout=timeout)
+    limit = min(8192, max(4096, request.travel_days * 1200)) if request else 4096
+    response = await llm.ainvoke(messages, temperature=0, timeout=timeout, **structured_options(llm, limit))
     if on_response:
         on_response(response)
     return response.content

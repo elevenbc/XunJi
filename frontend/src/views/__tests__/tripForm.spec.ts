@@ -4,6 +4,32 @@ import { renderer, TestElement } from './workbenchRenderer'
 
 afterEach(() => vi.unstubAllGlobals())
 
+it('sends optional access choices and an explicit first arrival without mixing scopes', async () => {
+  vi.stubGlobal('document', { activeElement: null })
+  const generate = vi.fn()
+  const root = new TestElement('root')
+  const app = renderer.createApp(TripForm, { onGenerate: generate })
+  app.mount(root)
+  const submit = () => (root.find('form', () => true).props.onSubmit as (e: Event) => void)(new Event('submit'))
+  try {
+    await root.button('北京').click()
+    await root.button('北京南站').click()
+    const time = root.find('input', el => el.props.type === 'time')
+    ;(time.props['onUpdate:modelValue'] as (value: string) => void)('08:40')
+    submit()
+    expect(generate.mock.calls[0][0]).toMatchObject({
+      access: { mode: 'full', origin: '北京南站', destination: '' },
+      flexible_start: false, first_arrival: '08:40',
+    })
+    const scope = root.find('input', el => el.props.value === 'visits')
+    ;(scope.props['onUpdate:modelValue'] as (value: string) => void)('visits')
+    submit()
+    expect(generate.mock.calls[1][0].access).toEqual({ mode: 'visits' })
+  } finally {
+    app.unmount()
+  }
+})
+
 it('keeps independent city and regional stays and submits the regional 30-day limit', async () => {
   vi.stubGlobal('document', { activeElement: null })
   const generate = vi.fn()

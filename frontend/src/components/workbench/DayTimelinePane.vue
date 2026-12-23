@@ -62,6 +62,13 @@ const forecast = computed(() => {
 const panel = ref<HTMLElement>()
 const instruction = ref('')
 const expanded = ref(false)
+const endpointForm = ref<{ start: string; end: string }>()
+async function applyEndpoints() {
+  if (!endpointForm.value || trip.busy) return
+  editDay(trip, { type: 'endpoints', ...endpointForm.value })
+  endpointForm.value = undefined
+  if (canCheck.value) await run(false)
+}
 const progress = ref('')
 const message = ref('')
 const checking = ref(false)
@@ -116,6 +123,7 @@ function submitMeal() {
 }
 
 watch(day, () => {
+  endpointForm.value = undefined
   suggestion.value = undefined
   modal.value = undefined
   mealForm.value = undefined
@@ -230,10 +238,31 @@ async function run(replan: boolean) {
           <button class="secondary text-[13px]" :disabled="!canCheck" @click="run(false)">
             <ListChecks :size="16" />{{ checking ? '检查中…' : '检查当天安排' }}
           </button>
+          <button class="chip min-h-10" :disabled="trip.busy" :aria-expanded="!!endpointForm"
+            @click="endpointForm = endpointForm ? undefined : {
+              start: day.start_source === 'pending' ? '' : day.start_anchor || '',
+              end: day.end_source === 'pending' ? '' : day.end_anchor || '' }">
+            指定接驳点
+          </button>
           <button v-if="day.attractions.length" class="chip min-h-10" :aria-pressed="expanded" @click="expanded = !expanded">
             <Sparkles :size="15" />单日 AI 重规划
           </button>
         </div>
+        <form v-if="endpointForm" class="space-y-2 rounded-xl bg-(--canvas) p-3" @submit.prevent="applyEndpoints">
+          <p class="muted text-xs">填写具体车站、航站楼或地点。留空保留原设置，确认后仅核对当天，不调用 AI。</p>
+          <label v-for="side in (['start', 'end'] as const)" :key="side" class="block text-sm">
+            {{ side === 'start' ? '出发地点' : '结束地点' }}
+            <input v-model.trim="endpointForm[side]" class="field" :list="'hub-' + index + side"
+              placeholder="尚未确定可留空" maxlength="160" />
+            <datalist :id="'hub-' + index + side">
+              <option v-for="place in (side === 'start' ? day.timeline?.origin : day.timeline?.destination)?.candidates"
+                :key="place" :value="place" />
+            </datalist>
+          </label>
+          <button class="chip min-h-10" :disabled="trip.busy || !endpointForm.start && !endpointForm.end">
+            {{ canCheck ? '应用并核对当天' : '应用到当天' }}
+          </button>
+        </form>
         <form v-if="expanded && day.attractions.length" class="space-y-2 rounded-xl bg-(--canvas) p-3" @submit.prevent="run(true)">
           <p class="muted text-xs">{{ allLocked ? '请先解锁至少一个景点。' : '保留已锁定景点的位置、酒店和餐饮。' }}</p>
           <input v-model.trim="instruction" class="field" maxlength="2000" aria-label="重规划要求" placeholder="例如，减少步行，增加博物馆" />
@@ -281,13 +310,17 @@ async function run(replan: boolean) {
             <span class="grid size-8 shrink-0 place-items-center rounded-full bg-[#059669] font-bold text-white">起</span>
             <div>
               <strong class="mr-2 text-emerald-700 tabular-nums dark:text-emerald-300">{{ day.timeline ? (day.timeline.suggested_departure || '待定') : day.start_time || '09:00' }} 出发</strong>
-              {{ start?.label || '起点待定' }}
+              {{ day.start_source === 'visits' ? '首站前接驳不计入' : day.timeline?.origin?.poi_name || day.timeline?.origin?.display_name || start?.label || '起点待定' }}
+              <p v-if="day.timeline?.origin?.candidates.length" class="muted mt-1 text-xs">待选择 {{ day.timeline.origin.candidates.join('、') }}</p>
               <p v-if="start?.address" class="muted mt-1 text-xs">{{ start.address }}</p>
             </div>
           </div>
           <div v-if="day.attractions.length" class="muted ml-8 flex items-center gap-2 border-l border-dashed border-emerald-500 py-3 pl-4 text-xs">
             <ArrowDown :size="14" />出发前往第 1 站
+            <span v-if="day.wait_before?.[0]">抵达后等候 {{ day.wait_before[0] }} 分钟再入场</span>
             <span v-if="day.timeline?.inbound_minutes">约 {{ day.timeline.inbound_minutes }} 分钟</span>
+            <span v-else-if="day.timeline?.origin?.travel_status === 'pending'">接驳待核实</span>
+            <span v-else-if="day.timeline?.origin?.reason === 'same_poi'">同一地点，无需接驳</span>
           </div>
         </li>
         <li v-for="(stop, i) in day.attractions" :key="stop.visit_id || index + ':' + i + ':' + stop.name">
@@ -310,12 +343,15 @@ async function run(replan: boolean) {
           <div class="muted ml-8 flex items-center gap-2 border-l border-dashed border-indigo-400 py-3 pl-4 text-xs">
             <ArrowDown :size="14" />{{ day.attractions.length ? '结束当日游览' : day.transportation }}
             <span v-if="day.timeline?.outbound_minutes">至终点约 {{ day.timeline.outbound_minutes }} 分钟</span>
+            <span v-else-if="day.timeline?.destination?.travel_status === 'pending'">接驳待核实</span>
+            <span v-else-if="day.timeline?.destination?.reason === 'same_poi'">同一地点，无需接驳</span>
           </div>
           <div class="flex items-center gap-3 rounded-xl border bg-(--surface) px-4 py-3">
             <span class="grid size-8 shrink-0 place-items-center rounded-full bg-[#4f46e5] font-bold text-white">终</span>
             <div>
               <strong class="mr-2 text-indigo-700 dark:text-indigo-300">{{ stay && !day.end_anchor ? '返程入住' : '当日结束点' }}</strong>
-              {{ endpoints?.endHotel?.label || day.end_anchor || stay || day.overnight_zone || endpoints?.endAnchor?.label }}
+              {{ day.end_source === 'visits' ? '末站后接驳不计入' : day.timeline?.destination?.poi_name || day.timeline?.destination?.display_name || endpoints?.endHotel?.label || day.end_anchor || stay || day.overnight_zone || endpoints?.endAnchor?.label }}
+              <p v-if="day.timeline?.destination?.candidates.length" class="muted mt-1 text-xs">待选择 {{ day.timeline.destination.candidates.join('、') }}</p>
               <p v-if="!day.end_anchor && day.hotel?.address" class="muted mt-1 text-xs">{{ day.hotel.address }}</p>
             </div>
           </div>

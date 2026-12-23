@@ -1,0 +1,5 @@
+# Install the matching CUDA wheel for your machine first (see docs/hybrid-retrieval.md).
+torch==2.8.0
+transformers==4.57.6
+numpy>=1.26
+safetensors>=0.4.3

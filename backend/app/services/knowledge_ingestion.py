@@ -220,7 +220,10 @@ def poi_evidence(pois: list[dict]) -> dict:
         location = None
         if poi.get("longitude") is not None and poi.get("latitude") is not None:
             location = {"longitude": poi["longitude"], "latitude": poi["latitude"]}
+        map_ids = {s["url"].split("/")[-1] for s in poi["sources"]
+                   if s.get("kind") == "amap" and (s.get("url") or "").startswith("https://www.amap.com/detail/")}
         result[poi["name"]] = {"name_zh": poi["name"], "sources": poi["sources"], "location": location,
+                               "poi_id": next(iter(map_ids)) if len(map_ids) == 1 else "",
                                "address": poi.get("address", ""),
                                "zones": [poi["zone"]] if poi.get("zone") else []}
     return result

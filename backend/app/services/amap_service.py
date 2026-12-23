@@ -15,6 +15,7 @@ from loguru import logger
 
 from ..config import get_settings
 from ..models.schemas import Location, POIInfo, WeatherInfo
+from .geo import is_geocodable
 
 # 复用根证书，HTTP 连接仍由各自事件循环内的客户端管理。
 _TLS = httpx.create_ssl_context(trust_env=False)
@@ -175,6 +176,8 @@ class AmapService:
         return result
 
     async def ageocode(self, address: str, city: str | None = None) -> Location | None:
+        if not is_geocodable(address):
+            return None
         params = {"address": address}
         if city:
             params["city"] = _city(city)

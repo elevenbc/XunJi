@@ -135,6 +135,11 @@ def _queries(brief: PlanningBrief) -> PlanningBrief:
 def build_rule_brief(request: TripRequest) -> PlanningBrief:
     places = [stay.city for stay in request.cities]
     origin, destination, priority, spots, exclusions, positive = _entities(request.free_text_input or "")
+    if request.access.mode == "visits":
+        origin = destination = ""
+    else:
+        origin = request.access.origin or origin
+        destination = request.access.destination or destination
     driving = bool(re.search(r"自驾|驾车|开车|租车", positive + request.transportation))
     scope = request.scope
     if scope == "auto":
@@ -188,7 +193,8 @@ async def parse_planning_intent(request: TripRequest, llm=None, *, on_response=N
             setattr(enriched, key, _unique(getattr(brief, key) + additions))
         for key in ("origin_hub", "destination_hub"):
             value = data.get(key)
-            if not getattr(brief, key) and isinstance(value, str) and 2 <= len(value) <= 30 and value in text:
+            if (request.access.mode != "visits" and not getattr(brief, key)
+                    and isinstance(value, str) and 2 <= len(value) <= 30 and value in text):
                 setattr(enriched, key, value)
         return _queries(enriched)
     except Exception:

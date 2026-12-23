@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
 from ...knowledge_graph.city_graph import CityKnowledgeGraph
+from ...knowledge_graph.retriever import retrieve_city_subgraph
 from ...services.knowledge_ingestion import ExtractionError, import_user_guide, ingest_notes_into_kb
 from ...services.xhs_service import XHSCookieExpiredError, XHSFetchError, preview_xhs_notes
 from ...storage.database import get_default_db_path
@@ -107,6 +108,26 @@ async def import_guide(guide: GuideImport, repository: Repository):
     except ExtractionError as exc:
         raise HTTPException(502, detail=str(exc)) from exc
     return _ingest_response(result)
+
+
+class RetrievalQuery(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    city: str = Field(min_length=1, max_length=80)
+    query: str = Field(min_length=1, max_length=1000)
+    required: list[str] = Field(default_factory=list, max_length=20)
+    exclusions: list[str] = Field(default_factory=list, max_length=20)
+
+
+@router.post("/retrieve")
+def preview_retrieval(payload: RetrievalQuery, repository: Repository):
+    """Preview the local retriever without running collection, maps or the planner."""
+    ctx = retrieve_city_subgraph(_city(payload.city), repository=repository, free_text=payload.query,
+                                required=payload.required, exclusions=payload.exclusions)
+    return {"city": ctx.city, "mode": ctx.stats.get("retrieval", "empty"),
+            "fallback": "embedding_error" in ctx.stats,
+            "required": [p["name"] for p in ctx.required_pois],
+            "results": [p["name"] for p in ctx.selected_pois],
+            "neighbors": [p["name"] for p in ctx.nearby_pois], "routes": ctx.paired_routes}
 
 
 @router.get("/cities")

@@ -34,6 +34,8 @@ class OfflineVerifier(domestic.DomesticMapClient):
     """Exercise the production cache keys and matching, replacing only network IO."""
     def __init__(self, maps):
         self.amap = maps
+        self.hours_cache, self.hubs, self.place_ids = None, {}, {}
+        self.checked_anchors = set()
         self.poi_cache, self.route_cache, self.anchors, self.hotel_cache = {}, {}, {}, {}
 
     async def __aexit__(self, *args):
@@ -45,6 +47,8 @@ class OfflineVerifier(domestic.DomesticMapClient):
             stop = self.amap.stops[params["keywords"]]
             return {"pois": [{"id": self.amap.ids[stop.name], "name": stop.name,
                               "location": f"{stop.lon},{stop.lat}", "business": {"opentime_week": stop.hours}}]}
+        if path == "v3/direction/walking":
+            return {"route": {"paths": [{"duration": 300}]}}
         return {"route": {"transits": [{"duration": 1200}]}}
 
 

@@ -3,10 +3,10 @@ import re
 from datetime import date, datetime, timedelta, timezone
 
 from ..models.schemas import DayPlan, DayTimeline, TripWarning
-from .opening_hours import opening_warning, opening_windows
+from .opening_hours import opening_warning, visit_schedule
 
 CHINA_TZ = timezone(timedelta(hours=8))
-TIME_CONFLICTS = {"closed_day", "outside_hours", "insufficient_visit_time",
+TIME_CONFLICTS = {"preference_window", "visit_order", "closed_day", "outside_hours", "insufficient_visit_time",
                   "driving_limit", "day_limit", "previous_day_departure"}
 
 
@@ -20,10 +20,14 @@ def minutes(value: str) -> int:
     return int(value[:2]) * 60 + int(value[3:])
 
 
-def windows_for(day: DayPlan, index: int):
+def schedule_for(day: DayPlan, index: int):
     hours = day.attractions[index].opening_hours
     fetched = datetime.fromisoformat(hours.fetched_at).astimezone(CHINA_TZ).date() if hours.fetched_at else None
-    return opening_windows(hours.weekly_text, hours.today_text, date.fromisoformat(day.date), fetched)
+    return visit_schedule(hours.weekly_text, hours.today_text, date.fromisoformat(day.date), fetched)
+
+
+def windows_for(day: DayPlan, index: int):
+    return schedule_for(day, index)[0]
 
 
 def is_unknown(code: str) -> bool:
@@ -48,7 +52,7 @@ def build_timeline(day: DayPlan, legs: list[int | None], inbound: int | None, ou
     policy = day.timing
     timeline = day.timeline = DayTimeline(inbound_minutes=inbound, outbound_minutes=outbound)
     travel = [inbound, *legs, outbound]
-    driving = bool(re.search(r"自驾|驾车|driv|car", day.transportation, re.I))
+    driving = bool(re.search(r"自驾|驾车|driv|car", day.requested_transport or day.transportation, re.I))
     known_travel = sum(t for t in travel if t is not None)
     if None not in travel:
         timeline.travel_minutes = known_travel
@@ -83,6 +87,9 @@ def build_timeline(day: DayPlan, legs: list[int | None], inbound: int | None, ou
                 cursor += travel_time
             if travel_time is not None and travel_time > 90:
                 warn("long_transfer", f"前往{stop.name}的交通约 {travel_time} 分钟，路程较长。", i)
+        window = stop.visit_window
+        if any(v in stop.follows for v in (s.visit_id for s in day.attractions[i+1:])):
+            warn("visit_order", f"{stop.name}与指定的先后顺序冲突。", i)
         duration = max(1, min(stop.visit_duration, 1440))
         pause = day.wait_before.get(i, 0)
         if cursor is not None and i:
@@ -92,15 +99,30 @@ def build_timeline(day: DayPlan, legs: list[int | None], inbound: int | None, ou
                     meals.remove(slot)
             if driving and travel_time and travel_time >= 180:
                 pause += policy.rest_minutes
+        # A short wait may satisfy an arrival preference. Never infer a missing leg.
+        if window and i and cursor is not None and 0 < window.earliest - cursor - pause <= 60:
+            pause = window.earliest - cursor
         timeline.break_minutes += pause
+        if day.wait_before.get(i, 0) > 30:
+            warn("long_wait", f"{stop.name}需要等候 {day.wait_before[i]} 分钟，建议调整抵达时刻或游览顺序。", i)
         if cursor is not None:
             cursor += pause
-        stop.estimated_arrival = clock(cursor) if cursor is not None else None
+        # Gate waiting consumes time but does not shift the requested first arrival.
+        arrival = start if not i else cursor
+        stop.estimated_arrival = clock(arrival) if arrival is not None else None
         end = cursor + duration if cursor is not None else None
         stop.estimated_departure = clock(end) if end is not None else None
-        windows = windows_for(day, i)
+        if window:
+            if cursor is None:
+                warn("preference_unknown", f"{stop.name}能否在{window.label}抵达待核。", i)
+            elif not window.earliest <= arrival <= window.latest:
+                code = "preference_window" if window.explicit else "description_time_unknown"
+                warn(code, f"{stop.name}预计{clock(arrival)}抵达，与{window.label}安排不符。", i)
+        windows, cutoff = schedule_for(day, i)
         if cursor is not None:
             code, detail = opening_warning(windows, cursor, end)
+            if cutoff is not None and cursor > cutoff:
+                code, detail = "outside_hours", f"预计抵达晚于最晚入场时间 {clock(cutoff)}，请调整顺序。"
         elif windows is None or windows == []:
             code, detail = opening_warning(windows, 0, 0)
         else:

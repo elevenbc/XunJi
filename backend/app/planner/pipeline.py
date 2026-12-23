@@ -30,10 +30,12 @@ from ..storage.database import get_default_db_path
 from ..storage.knowledge_repository import KnowledgeRepository, merge_sources
 from .candidates import CandidateRegistry, amap_evidence, classify_poi_role, is_attraction_poi
 from .assembler import plan_weather
+from .experience import record_outcome
 from .grounded import MapQueries
 from .intent import PlanningBrief, parse_planning_intent
 from .prompts import build_planner_user_prompt, format_hotel_context, format_weather_context
-from .response_parser import repair_json_with_llm
+from .trip_access import apply_trip_access
+from .response_parser import repair_json_with_llm, structured_options
 from .geo_verify import verify_and_relocate_plan_locations
 from .route_optimizer import compute_plan_distance_km, optimize_plan_routes
 from .review import PlanningState
@@ -55,6 +57,10 @@ class PlanningMetrics:
     llm_latency_ms: int = 0
     fallbacks: list[str] = field(default_factory=list)
     graph_rag_hits: dict[str, int] = field(default_factory=dict)
+    retrieval_modes: dict[str, str] = field(default_factory=dict)
+    draft_ids: list[str] = field(default_factory=list)
+    candidate_trace: list[dict] = field(default_factory=list)
+    experience_gaps: list[str] = field(default_factory=list)
     route_distance_before_km: float = 0.0
     route_distance_after_km: float = 0.0
     route_saved_km: float = 0.0
@@ -252,7 +258,7 @@ class DomesticTripPlanner:
         return self._metrics.get() or self._last_completed
 
     def _retrieve_graph(self, city: str, request: TripRequest, forecasts: list, allow_shopping: bool,
-                        goals=None, exclusions=None) -> GraphRAGContext:
+                        goals=None, exclusions=None, required=None) -> GraphRAGContext:
         repository = self.knowledge_repository
         if repository is None:
             # A real collection initializes SQLite. Read-only recall should never
@@ -262,7 +268,8 @@ class DomesticTripPlanner:
             repository = KnowledgeRepository(read_only=True)
         return retrieve_city_subgraph(
             city, preferences=request.preferences, weather_forecasts=forecasts, allow_shopping=allow_shopping,
-            free_text=request.free_text_input or "", repository=repository, goals=goals, exclusions=exclusions,
+            free_text=request.free_text_input or "", repository=repository, goals=goals,
+            exclusions=exclusions, required=required,
         )
 
     async def _collect_city(self, city: str, request: TripRequest, evidence: CityEvidence, metrics: PlanningMetrics,
@@ -343,14 +350,8 @@ class DomesticTripPlanner:
             forecasts or [], format_hotel_context(city, verified_hotels), candidates,
         )
 
-    async def _generate(self, messages, deadline, metrics, *, max_tokens=None, retry=True):
-        options = dict(temperature=0.2)
-        if getattr(self.llm, "provider", "openai-compatible") == "anthropic":
-            options["max_tokens"] = max_tokens or 8192
-        else:
-            options["response_format"] = {"type": "json_object"}
-            if max_tokens:
-                options["max_tokens"] = max_tokens
+    async def _generate(self, messages, deadline, metrics, *, max_tokens=2048, retry=True):
+        options = dict(temperature=0.2, **structured_options(self.llm, max_tokens))
 
         async def invoke():
             if not hasattr(self.llm, "ainvoke"):
@@ -366,16 +367,20 @@ class DomesticTripPlanner:
             return response.content
 
         for attempt in range(2):
-            remaining = deadline - perf_counter()
+            started = perf_counter()
+            remaining = deadline - started
             if remaining <= 0:
                 raise TimeoutError("旅行规划超时")
             options["timeout"] = math.ceil(remaining)
-            # Reserve a portion of the same deadline for a single transient retry.
-            limit = remaining * .75 if retry and not attempt else remaining
             try:
-                return await asyncio.wait_for(invoke(), limit)
+                content = await asyncio.wait_for(invoke(), remaining)
+                if (content or "").strip():
+                    return content
+                raise ValueError("规划模型返回空内容")
             except (TimeoutError, httpx.TimeoutException, OpenAITimeout, AnthropicTimeout):
-                if attempt or not retry or deadline <= perf_counter():
+                # Only an early transport failure leaves a useful retry budget.
+                now = perf_counter()
+                if attempt or not retry or now - started > 15 or deadline - now < 45:
                     raise
                 metrics.fallbacks.append("timeout_retry")
 
@@ -388,14 +393,28 @@ class DomesticTripPlanner:
                 goals = self.supervisor.research.gaps(brief, registry, city) if brief else None
                 context = await asyncio.to_thread(
                     self._retrieve_graph, city, request, weather.get(city, []), registry.allow_shopping,
-                    goals, brief.exclusions if brief else None)
+                    goals, brief.exclusions if brief else None,
+                    [*brief.priority_spots, *brief.requested_spots] if brief else None)
+                metrics.retrieval_modes[city] = context.stats.get("retrieval", "empty")
+                if context.stats.get("embedding_error"):
+                    metrics.fallbacks.append(f"embedding:{city}")
                 metrics.gap_queries += len(context.gap_queries)
                 metrics.gap_hits += len(context.gap_hits)
-                for name, item in poi_evidence(context.selected_pois).items():
-                    if not evidence or name not in evidence.get(city, {}) or name in context.gap_hits:
+                for channel, group in (("graph_required", context.required_pois),
+                                       ("graph_ranked", context.selected_pois),
+                                       ("graph_nearby", context.nearby_pois)):
+                    for poi in group:
+                        name = poi["name"]
+                        item = poi_evidence([poi])[name]
+                        if not item["sources"]:
+                            item["location"] = None
+                        item["channels"] = [channel]
+                        if (any(s.get("kind") == "xhs" for s in item["sources"])
+                                and channel != "graph_nearby"):
+                            item["experience"] = " ".join((poi.get("summary") or "").split())[:68]
                         registry.register_evidence(city, name, item)
                 graph[city] = context.prompt_text
-                metrics.graph_rag_hits[city] = len(context.selected_pois)
+                metrics.graph_rag_hits[city] = len(context.all_pois)
             except Exception as exc:
                 logger.warning("Graph retrieval failed city={} error={}", city, type(exc).__name__)
                 metrics.fallbacks.append(f"graph_rag:{city}")
@@ -436,8 +455,10 @@ class DomesticTripPlanner:
                 attractions[city], forecasts, hotels[city], candidates = result
                 if brief.route_mode != "regional_loop" and brief.scope == "city":
                     weather[city] = forecasts
-                for name, item in [*evidence[city].items(), *candidates]:
-                    registry.register_evidence(city, name, item)
+                for name, item in evidence[city].items():
+                    registry.register_evidence(city, name, dict(item, channels=["guide"]))
+                for name, item in candidates:
+                    registry.register_evidence(city, name, dict(item, channels=["focus_map"]))
             places = list(evidence)
             if brief.route_mode == "regional_loop" or brief.scope != "city":
                 places += brief.requested_spots[:10]
@@ -500,7 +521,7 @@ class DomesticTripPlanner:
                       weather, graph, memory, prompt, started, previous=None, shared_client=None):
         async def generate(messages):
             with metrics.stage("llm"):
-                return await self._generate(messages, deadline, metrics)
+                return await self._generate(messages, deadline, metrics, max_tokens=2048)
 
         async def repair(raw):
             if not hasattr(self.llm, "ainvoke"):
@@ -536,13 +557,16 @@ class DomesticTripPlanner:
             plan = await self.supervisor.schedule.draft(request, brief, route, registry, weather, graph,
                                                         memory, deadline, metrics, self._generate, repair, previous)
             await _progress(progress, "plan_repair", "正在检查重复景点、住宿和重点需求…", 86)
+            metrics.draft_ids = [s.candidate_id for day in plan.days for s in day.attractions]
             with metrics.stage("critic"):
                 plan = await self.supervisor.critic.repair_structure(
                     plan, request, brief, route, registry, metrics, deadline, self._generate)
 
+        apply_trip_access(plan, request, brief, legacy=isinstance(route, TripPlan))
         plan.collection_notices.extend(items.notice for items in evidence.values() if items.notice)
         for day in plan.days:
             day.timing = request.timing.model_copy()
+            day.requested_transport = request.transportation or ""
             day.timeline = None
             day.wait_before = {}
             day.schedule_stale = True
@@ -555,6 +579,7 @@ class DomesticTripPlanner:
                 metrics.fallbacks.append("geo_verify")
                 plan.collection_notices.append("地理纠偏未全部完成，请核对地图。")
         ensure_visits(plan, initial=True)
+        plan.focus_notes = (request.free_text_input or "").strip()
         with metrics.stage("route_optimize"):
             plan, stats = optimize_plan_routes(plan)
             metrics.route_distance_before_km = stats["before_km"]
@@ -580,8 +605,9 @@ class DomesticTripPlanner:
                     metrics.route_distance_after_km = compute_plan_distance_km(plan)
                     metrics.route_saved_km = round(metrics.route_distance_before_km - metrics.route_distance_after_km, 3)
                     plan.collection_notices.extend(f"时间核验后已调整：{change}" for change in state.changes)
+        record_outcome(plan, registry, metrics)
         with metrics.stage("budget"):
-            recalculate_budget(plan)
+            recalculate_budget(plan, accommodation=request.accommodation)
             metrics.budget_total = plan.budget.total
         plan.planning_report = metrics.report(len(registry.by_id), started)
         return plan

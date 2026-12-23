@@ -20,9 +20,29 @@ class TimingPolicy(BaseModel):
     max_day_minutes: Optional[int] = Field(default=None, ge=1, le=1440)
 
 
+class TripAccess(BaseModel):
+    mode: Literal["full", "visits"] = "full"
+    origin: str = Field(default="", max_length=160)
+    destination: str = Field(default="", max_length=160)
+
+    @field_validator("origin", "destination")
+    @classmethod
+    def clean_place(cls, value):
+        return " ".join(value.split())
+
+    @model_validator(mode="after")
+    def check_scope(self):
+        if self.mode == "visits" and (self.origin or self.destination):
+            raise ValueError("仅计算游览范围时不能同时指定外部接驳点")
+        return self
+
+
 class TripRequest(BaseModel):
     """旅行规划请求"""
     compare_routes: bool = False
+    access: TripAccess = Field(default_factory=TripAccess)
+    flexible_start: bool = True
+    first_arrival: Optional[str] = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     timing: TimingPolicy = Field(default_factory=TimingPolicy)
     scope: Literal["auto", "city", "province", "region"] = "auto"
     route_mode: Literal["auto", "strict_stays", "regional_loop"] = "auto"
@@ -110,8 +130,19 @@ class TripWarning(BaseModel):
     attraction_index: Optional[int] = None
 
 
+class VisitWindow(BaseModel):
+    label: str = Field(max_length=32)
+    earliest: int = Field(ge=0, lt=1440)
+    latest: int = Field(ge=0, lt=1440)
+    explicit: bool = True
+
+
 class Attraction(BaseModel):
     """景点信息"""
+    candidate_id: str = ""
+    retrieval_channels: List[str] = Field(default_factory=list)
+    visit_window: Optional[VisitWindow] = None
+    follows: List[str] = Field(default_factory=list, max_length=20)
     visit_id: str = Field(default="", max_length=80, description="行程内单次游览标识，独立于地点和排序")
     name: str = Field(..., description="景点名称")
     address: str = Field(..., description="地址")
@@ -134,6 +165,7 @@ class Attraction(BaseModel):
     estimated_arrival: Optional[str] = None
     estimated_departure: Optional[str] = None
     travel_minutes: Optional[int] = None
+    leg_mode: str = ""
     travel_source: Literal["amap", "unknown"] = "unknown"
 
 
@@ -163,7 +195,21 @@ class Hotel(BaseModel):
     estimated_cost: float = Field(default=0, ge=0, description="预估费用(元/晚)")
 
 
+class RouteEndpoint(BaseModel):
+    role: Literal["hotel", "hub", "place", "none"] = "none"
+    display_name: str = ""
+    poi_name: str = ""
+    poi_id: str = ""
+    location: Optional[Location] = None
+    status: Literal["verified", "pending", "conflict", "not_required"] = "not_required"
+    reason: str = ""
+    candidates: List[str] = Field(default_factory=list)
+    travel_status: Literal["verified", "estimated", "pending", "not_required"] = "pending"
+
+
 class DayTimeline(BaseModel):
+    origin: Optional[RouteEndpoint] = None
+    destination: Optional[RouteEndpoint] = None
     status: Literal["PASS", "WARN_UNVERIFIED", "FAIL_HARD"] = "WARN_UNVERIFIED"
     suggested_departure: Optional[str] = None
     estimated_finish: Optional[str] = None
@@ -172,6 +218,9 @@ class DayTimeline(BaseModel):
     travel_minutes: Optional[int] = None
     break_minutes: int = 0
     total_minutes: Optional[int] = None
+
+
+AnchorSource = Literal["legacy", "form", "notes", "generated", "pending", "visits", "edited"]
 
 
 class DayPlan(BaseModel):
@@ -184,9 +233,13 @@ class DayPlan(BaseModel):
     overnight_zone: str = ""
     start_anchor: Optional[str] = None
     end_anchor: Optional[str] = None
+    start_source: AnchorSource = "legacy"
+    end_source: AnchorSource = "legacy"
+    flexible_start: bool = False
     is_transfer_day: bool = Field(default=False, description="是否为城际移动日")
     transfer_info: Optional[str] = Field(default="", description="城际交通信息")
     description: str = Field(..., description="当日行程描述")
+    requested_transport: str = ""
     transportation: str = Field(..., description="交通方式")
     accommodation: str = Field(..., description="住宿")
     accommodation_cost: float = Field(default=0, ge=0, description="未选具体酒店时的每晚估价")

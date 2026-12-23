@@ -2,6 +2,7 @@
 
 import asyncio
 import inspect
+import re
 import sys
 from contextlib import suppress
 from pathlib import Path
@@ -18,6 +19,16 @@ _WAITING = "请在弹出的浏览器窗口中扫码登录小红书，登录成�
 _CLOSED = "已关闭登录窗口，本次更新已取消。"
 _TIMEOUT = "等待扫码登录超时（3 分钟），请重新点击「一键扫码更新」。"
 _ORIGINS = ["https://www.xiaohongshu.com", "https://edith.xiaohongshu.com"]
+
+
+def _validation_message(result: tuple) -> str:
+    # 上游错误文本可能含请求信息，只展示数字错误码和本地提示。
+    match = re.search(r"\bcode=(-?\d{1,9})\b", str(result[-1]))
+    code = f"（错误码 {match[1]}）" if match else ""
+    reason = result[1] if len(result) > 2 else "error"
+    if reason == "expired":
+        return f"小红书未接受当前登录状态{code}。请在弹窗内完成登录或平台验证，再点「重新验证」。"
+    return f"已检测到登录信息，但攻略搜索验证失败{code}。请检查网络或平台提示后重新验证。"
 
 
 def find_system_browser() -> tuple[str | None, str | None]:
@@ -75,7 +86,7 @@ def save_xhs_cookie(cookie_str: str) -> dict:
     return masked
 
 
-async def _launch_browser(profile_dir: Path):
+async def _launch_browser(profile_dir: Path | None):
     from playwright.async_api import async_playwright
 
     channel, path = find_system_browser()
@@ -90,7 +101,9 @@ async def _launch_browser(profile_dir: Path):
         raise
     try:
         context = await playwright.chromium.launch_persistent_context(
-            user_data_dir=str(profile_dir), headless=False, channel=channel, executable_path=path,
+            # 空字符串让 Playwright 创建临时目录，换号时不读取原登录态。
+            user_data_dir=str(profile_dir) if profile_dir is not None else "",
+            headless=False, channel=channel, executable_path=path,
         )
         return context, playwright
     except BaseException:
@@ -111,6 +124,7 @@ class XhsLoginManager:
                  poll_interval: float = 2.0, timeout_seconds: float = 180.0,
                  browser_launcher=_launch_browser, validator=validate_xhs_cookie, on_save=save_xhs_cookie):
         self.profile_dir = profile_dir
+        self._switch_account = False
         self.poll_interval = poll_interval
         self.timeout_seconds = timeout_seconds
         self.browser_launcher = browser_launcher
@@ -122,20 +136,37 @@ class XhsLoginManager:
         self._task = None
         self._worker = None
         self._cancel_event = Event()
+        self._retry_event = Event()
+        self._last_validation_error = ""
         self._context = None
 
     def status(self) -> dict:
         status, message = self._state
         return {"session_id": self.session_id, "status": status, "message": message,
+                "can_retry": status == "waiting_login" and bool(self._last_validation_error),
                 "valid": status == "completed", "settings": self.settings}
 
-    async def start(self) -> dict:
+    def retry(self, session_id: str) -> dict:
+        if session_id != self.session_id:
+            raise ValueError("扫码窗口已变更，请重新打开设置。")
+        if self.status()["can_retry"] and not self._cancel_event.is_set():
+            self._retry_event.set()
+            return {**self.status(), "status": "verifying", "can_retry": False,
+                    "message": "正在重新验证当前窗口的登录状态…"}
+        return self.status()
+
+    async def start(self, *, switch_account: bool = False) -> dict:
         if self._task and not self._task.done():
+            if switch_account != self._switch_account:
+                raise ValueError("已有扫码窗口，请先取消当前登录再切换方式。")
             return self.status()
+        self._switch_account = switch_account
         self.session_id = uuid4().hex
         self.settings = None
         self._state = ("launching", "正在打开本机浏览器…")
         self._cancel_event.clear()
+        self._retry_event.clear()
+        self._last_validation_error = ""
         self._task = asyncio.create_task(self._run())
         return self.status()
 
@@ -189,8 +220,10 @@ class XhsLoginManager:
         try:
             if self._cancel_event.is_set():
                 return
-            self.profile_dir.mkdir(parents=True, exist_ok=True)
-            launched = await self.browser_launcher(self.profile_dir)
+            profile = None if self._switch_account else self.profile_dir
+            if profile is not None:
+                profile.mkdir(parents=True, exist_ok=True)
+            launched = await self.browser_launcher(profile)
             if isinstance(launched, tuple):
                 self._context, playwright = launched
             else:
@@ -203,7 +236,11 @@ class XhsLoginManager:
                 async with asyncio.timeout(self.timeout_seconds):
                     return await self._wait_for_login(context)
             except TimeoutError:
-                self._state = ("failed", _TIMEOUT)
+                if self._last_validation_error:
+                    detail = self._last_validation_error.split("。")[0]
+                    self._state = ("failed", f"{detail}。扫码窗口已超时，原配置未更改。")
+                else:
+                    self._state = ("failed", _TIMEOUT)
         except Exception as exc:
             if self._context and (_window_closed(self._context) or "has been closed" in str(exc)):
                 self._state = ("cancelled", _CLOSED)
@@ -220,23 +257,38 @@ class XhsLoginManager:
                     await playwright.stop()
 
     async def _wait_for_login(self, context):
-        checked_fingerprints = set()
+        last_checked = None
         while not self._cancel_event.is_set():
             if _window_closed(context):
                 self._state = ("cancelled", _CLOSED)
                 return
             cookie = cookies_to_header(await context.cookies(_ORIGINS))
             fp = auth_fingerprint(cookie)
-            if all(fp) and fp not in checked_fingerprints:
-                checked_fingerprints.add(fp)
-                self._state = ("verifying", "检测到登录态，正在验证小红书 Cookie 有效性…")
+            if not all(fp):
+                last_checked = None
+                self._last_validation_error = ""
+                self._retry_event.clear()
+            elif fp != last_checked or self._retry_event.is_set():
+                last_checked = fp
+                self._retry_event.clear()
+                self._state = ("verifying", "已检测到登录信息，正在验证攻略搜索是否可用…")
+                # 扫码确认后浏览器可能仍在写入会话，使用最新的一组信息验证。
+                if self._switch_account:
+                    await asyncio.sleep(min(self.poll_interval, 1.0))
+                    if _window_closed(context):
+                        self._state = ("cancelled", _CLOSED)
+                        return
+                    cookie = cookies_to_header(await context.cookies(_ORIGINS))
+                    if auth_fingerprint(cookie) != fp:
+                        continue
                 result = await self.validator(cookie)
                 if _window_closed(context):
                     self._state = ("cancelled", _CLOSED)
                     return
                 if result[0]:
                     return cookie
-            self._state = ("waiting_login", _WAITING)
+                self._last_validation_error = _validation_message(result)
+            self._state = ("waiting_login", self._last_validation_error or _WAITING)
             await asyncio.sleep(self.poll_interval)
 
 

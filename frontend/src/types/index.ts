@@ -96,6 +96,18 @@ export interface Budget {
   total: number
 }
 
+export interface RouteEndpoint {
+  role: 'hotel' | 'hub' | 'place' | 'none'
+  display_name: string
+  poi_name: string
+  poi_id: string
+  location?: { longitude: number; latitude: number } | null
+  status: 'verified' | 'pending' | 'conflict' | 'not_required'
+  reason: string
+  candidates: string[]
+  travel_status: 'verified' | 'estimated' | 'pending' | 'not_required'
+}
+
 export interface DayPlan {
   date: string
   day_index: number
@@ -105,6 +117,9 @@ export interface DayPlan {
   overnight_zone?: string
   start_anchor?: string | null
   end_anchor?: string | null
+  start_source?: 'legacy' | 'form' | 'notes' | 'generated' | 'pending' | 'visits' | 'edited'
+  end_source?: DayPlan['start_source']
+  flexible_start?: boolean
   is_transfer_day?: boolean
   transfer_info?: string
   description: string
@@ -121,6 +136,8 @@ export interface DayPlan {
     status: 'PASS' | 'WARN_UNVERIFIED' | 'FAIL_HARD'
     suggested_departure?: string | null
     estimated_finish?: string | null
+    origin?: RouteEndpoint | null
+    destination?: RouteEndpoint | null
     inbound_minutes?: number | null
     outbound_minutes?: number | null
     travel_minutes?: number | null
@@ -224,6 +241,9 @@ export interface TripPlan {
 }
 
 export interface TripFormData {
+  access?: { mode: 'full' | 'visits'; origin?: string; destination?: string }
+  flexible_start?: boolean
+  first_arrival?: string
   compare_routes?: boolean
   timing?: DayPlan['timing']
   scope?: 'auto' | 'city' | 'province' | 'region'
@@ -539,6 +559,7 @@ export interface XhsCookieStatus {
 }
 
 export interface XhsLoginStatus {
+  can_retry?: boolean
   session_id: string
   status: 'idle' | 'launching' | 'waiting_login' | 'verifying' | 'completed' | 'failed' | 'cancelled'
   message: string

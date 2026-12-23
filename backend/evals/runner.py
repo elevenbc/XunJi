@@ -203,7 +203,8 @@ async def _evaluate(case: EvalScenario, repository: KnowledgeRepository) -> dict
         }
         if case.pair:
             pair = " ↔ ".join(sorted(case.pair))
-            checks["graph_pair"] = (f"{pair}（顺路推荐" in model.prompt and
+            checks["graph_pair"] = (f"{pair}（直线" in model.prompt and
+                "共现×" in model.prompt.partition(f"{pair}（直线")[2].partition("）")[0] and
                 any(set(case.pair) <= {a.name for a in d.attractions} for d in plan.days))
         if case.rainy_indoor:
             ranking = model.prompt.partition(f"{case.city}候选景点：")[2].split("\n")[0]

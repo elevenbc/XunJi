@@ -176,6 +176,25 @@ describe('itinerary projections and review', () => {
     expect(localLegs(plan, 0, 1).every(l => l.minutes === null)).toBe(true)
   })
 
+  it('uses verified endpoints for hotel and independent station legs', () => {
+    const plan = fixture().data!
+    const [first, second] = plan.days
+    first.hotel = hotel('指定旅馆', 116)
+    second.start_anchor = '城区经济型酒店'
+    second.schedule_stale = false
+    second.timeline = {
+      status: 'PASS', break_minutes: 0, inbound_minutes: 17, outbound_minutes: 28,
+      origin: { role: 'hotel', reason: 'selected_hotel', status: 'verified', travel_status: 'verified',
+        poi_name: '指定旅馆', poi_id: 'H1', display_name: second.start_anchor, candidates: [] },
+      destination: { role: 'hub', reason: 'map', status: 'verified', travel_status: 'verified',
+        poi_name: '西安北站', poi_id: 'S1', display_name: '西安北站', candidates: [],
+        location: { longitude: 108.94, latitude: 34.38 } },
+    }
+    expect(resolveDayEndpoints(plan, 1).endAnchor?.position).toEqual([108.94, 34.38])
+    expect(resolveDayEndpoints(plan, 1).startHotel?.label).toBe('指定旅馆')
+    expect(localLegs(plan, 1, null).some(l => l.from === '指定旅馆' && l.minutes === 17)).toBe(true)
+  })
+
   it('shows each transfer-only leg once, including an unknown journey and a verified zero', () => {
     const plan = fixture().data!
     plan.days.forEach((d, i) => {
@@ -248,6 +267,27 @@ describe('itinerary projections and review', () => {
     await nextTick()
     await nextTick()
   }
+
+  it('updates the draft endpoints and invalidates only the affected day', async () => {
+    const { trip } = await setup()
+    const before = trip.draftPlan!.days[1]
+    trip.draftPlan!.days[0].wait_before = { 0: 45 }
+    editDay(trip, { type: 'endpoints', start: '  北京站 ', end: '北京南站' })
+    expect(trip.draftPlan!.days[0]).toMatchObject({
+      start_anchor: '北京站', end_anchor: '北京南站', schedule_stale: true, timeline: null,
+      start_source: 'edited', end_source: 'edited', wait_before: { 0: 45 },
+    })
+    expect(trip.draftPlan!.days[1].timeline).toEqual(before.timeline)
+  })
+
+  it('confirms a suggested origin without accepting the suggested return', async () => {
+    const { trip } = await setup()
+    Object.assign(trip.draftPlan!.days[0], {
+      start_anchor: '北京站', end_anchor: '北京南站', start_source: 'pending', end_source: 'pending',
+    })
+    editDay(trip, { type: 'endpoints', start: '北京站', end: '' })
+    expect(trip.draftPlan!.days[0]).toMatchObject({ start_source: 'edited', end_source: 'pending' })
+  })
 
   it('reads a historical visit in isolation without touching current selection, draft or undo', async () => {
     vi.spyOn(api, 'getPlanRevision').mockResolvedValue(historical())

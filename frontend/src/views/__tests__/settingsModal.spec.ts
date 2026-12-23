@@ -45,6 +45,33 @@ afterEach(() => {
 })
 
 describe('小红书 Cookie 更新', () => {
+  it('搜索验证失败时保留扫码窗口，重新验证同一会话后才更新配置', async () => {
+    const { root, field, saved, start, poll } = await mountModal()
+    poll.mockResolvedValueOnce({ ...waiting, message: '攻略搜索验证失败', can_retry: true })
+    const retry = vi.spyOn(api, 'retryXhsLogin').mockResolvedValue({
+      ...waiting, status: 'completed', settings: { xhs_cookie: masked },
+    })
+    await root.button('扫码切换账号').click()
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(root.content).toContain('攻略搜索验证失败')
+    expect(field.value).toBe('old')
+    await root.button('重新验证').click()
+    expect(retry).toHaveBeenCalledWith('session', base)
+    expect(start).toHaveBeenCalledOnce()
+    expect(saved).toHaveBeenCalledOnce()
+    expect(field.value).toBe(masked)
+  })
+
+  it('扫码切换账号使用独立登录窗口，取消后保留原设置', async () => {
+    const { root, field, saved, start, cancel } = await mountModal()
+    await root.button('扫码切换账号').click()
+    expect(start).toHaveBeenCalledWith(base, true)
+    await root.button('取消登录').click()
+    expect(cancel).toHaveBeenCalledWith(base)
+    expect(field.value).toBe('old')
+    expect(saved).not.toHaveBeenCalled()
+  })
+
   it('扫码完成后只更新脱敏 Cookie，通知页面并停止轮询', async () => {
     const { root, field, saved, start, poll } = await mountModal()
     poll.mockResolvedValueOnce(waiting).mockResolvedValueOnce({

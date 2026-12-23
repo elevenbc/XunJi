@@ -53,7 +53,7 @@ function dismissLogin() {
   void api.cancelXhsLogin(target.value).catch(() => { /* 后端超时后也会自动关闭窗口 */ })
 }
 
-async function requestLogin(action: 'start' | 'status' | 'cancel') {
+async function requestLogin(action: 'start' | 'status' | 'cancel' | 'retry', switchAccount = false) {
   stopPolling()
   const request = loginRequest
   if (action === 'start') {
@@ -62,9 +62,20 @@ async function requestLogin(action: 'start' | 'status' | 'cancel') {
     login.value = { session_id: '', status: 'launching', message: '正在打开本机浏览器…' }
   }
   cancelling.value = action === 'cancel'
-  const send = { start: api.startXhsLogin, status: api.getXhsLoginStatus, cancel: api.cancelXhsLogin }[action]
+  const sessionId = login.value?.session_id ?? ''
+  if (action === 'retry' && login.value) {
+    login.value = { ...login.value, can_retry: false, status: 'verifying', message: '正在重新验证…' }
+  }
+  const send = {
+    start: api.startXhsLogin,
+    status: api.getXhsLoginStatus,
+    retry: (url: string) => api.retryXhsLogin(sessionId, url),
+    cancel: api.cancelXhsLogin,
+  }[action]
   try {
-    const result = await send(target.value)
+    const result = action === 'start' && switchAccount
+      ? await api.startXhsLogin(target.value, true)
+      : await send(target.value)
     const active = ['launching', 'waiting_login', 'verifying'].includes(result.status)
     if (closed && action === 'start' && active) dismissLogin()
     if (request !== loginRequest) return
@@ -229,6 +240,9 @@ onMounted(() => {
               <button type="button" class="primary min-h-9 px-3" :disabled="cookieBusy" @click="requestLogin('start')">
                 <QrCode :size="16" />一键扫码更新
               </button>
+              <button type="button" class="secondary min-h-9" :disabled="cookieBusy" @click="requestLogin('start', true)">
+                扫码切换账号
+              </button>
               <button type="button" class="secondary min-h-9" :disabled="cookieBusy" @click="importCookie()">
                 <ClipboardPaste :size="16" />{{ importing ? '正在导入…' : '剪贴板智能导入' }}
               </button>
@@ -236,9 +250,12 @@ onMounted(() => {
                 {{ testing ? '检测中…' : '检测 Cookie' }}
               </button>
             </div>
+            <p class="muted mt-2 text-xs">更新会沿用原浏览器登录状态。换号请选择「扫码切换账号」，新账号验证通过后自动保存。</p>
             <div v-if="login" class="mt-3 flex items-center gap-2 rounded-lg bg-(--tint) p-3 text-[13px]">
-              <LoaderCircle :size="16" class="accent shrink-0 animate-spin" aria-hidden="true" />
+              <LoaderCircle v-if="!login.can_retry" :size="16" class="accent shrink-0 animate-spin" aria-hidden="true" />
               <span role="status" class="flex-1">{{ cancelling ? '正在取消登录…' : login.message }}</span>
+              <button v-if="login.can_retry" type="button" class="primary min-h-8 px-2 py-1" :disabled="cancelling"
+                @click="requestLogin('retry')">重新验证</button>
               <button type="button" class="secondary min-h-8 px-2 py-1" :disabled="cancelling || !login.session_id"
                 @click="requestLogin('cancel')">取消登录</button>
             </div>

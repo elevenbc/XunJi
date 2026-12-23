@@ -65,13 +65,24 @@ async def import_xhs_cookie(payload: XhsCookieImportPayload):
 
 
 @router.post("/xhs/login/start")
-async def start_xhs_login():
-    return await xhs_login_manager.start()
+async def start_xhs_login(switch_account: bool = False):
+    try:
+        return await xhs_login_manager.start(switch_account=switch_account)
+    except ValueError as exc:
+        raise HTTPException(409, detail=str(exc)) from exc
 
 
 @router.get("/xhs/login/status")
 async def get_xhs_login_status():
     return xhs_login_manager.status()
+
+
+@router.post("/xhs/login/retry")
+async def retry_xhs_login(session_id: str):
+    try:
+        return xhs_login_manager.retry(session_id)
+    except ValueError as exc:
+        raise HTTPException(409, detail=str(exc)) from exc
 
 
 @router.post("/xhs/login/cancel")

@@ -9,6 +9,7 @@ function hotel(day?: DayPlan) {
 function timingInputs(day: DayPlan) {
   return JSON.stringify([
     day.start_time || '09:00', day.start_anchor || '', day.end_anchor || '', day.overnight_zone || '',
+    day.start_source, day.end_source,
     day.transportation, day.wait_before ?? {}, day.meals.map(m => m.type),
     day.attractions.map(a => [a.name, a.location.longitude, a.location.latitude, a.visit_duration]),
   ])
